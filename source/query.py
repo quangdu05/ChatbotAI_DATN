@@ -31,5 +31,5 @@ while True:
     for index, metadata in enumerate(results["metadatas"][0], start=1):
         print(
             f"{index}. {metadata['brand']} {metadata['model']} "
-            f"- {metadata['estimated_price_vnd']} VND"
+            f"- {metadata['price_display_vnd']} VND"
         )

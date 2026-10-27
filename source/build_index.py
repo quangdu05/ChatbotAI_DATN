@@ -1,0 +1,250 @@
+"""Build the ChromaDB product index for the RAG chatbot.
+
+Script này đọc toàn bộ file CSV trong thư mục data, tạo embedding cho từng
+sản phẩm bằng model E5, rồi ghi vào ChromaDB với metadata kiểu số để có thể
+lọc theo giá, RAM, cân nặng, pin, camera...
+
+Chạy:
+    python source/build_index.py
+"""
+
+import csv
+import re
+from pathlib import Path
+
+import chromadb
+from chromadb.errors import NotFoundError
+from langchain_core.documents import Document
+from sentence_transformers import SentenceTransformer
+
+
+# Lấy thư mục gốc project từ vị trí file build_index.py.
+BASE_DIR = Path(__file__).resolve().parents[1]
+
+# Thư mục chứa dữ liệu CSV và thư mục lưu vector database.
+DATA_DIR = BASE_DIR / "data"
+CHROMA_DIR = BASE_DIR / "chroma_db"
+
+# Tên collection và model embedding dùng xuyên suốt project.
+COLLECTION_NAME = "product_catalog"
+EMBEDDING_MODEL = "intfloat/multilingual-e5-small"
+
+# Số document xử lý trong một lần encode/upsert.
+BATCH_SIZE = 64
+
+
+def first_number(value: object) -> float | None:
+    """Trả về số đầu tiên tìm thấy trong một ô CSV, hoặc None nếu không có."""
+    match = re.search(r"\d+(?:[.,]\d+)?", str(value))
+    if not match:
+        return None
+    return float(match.group(0).replace(",", "."))
+
+
+def parse_price_vnd(value: object) -> int:
+    """Chuyển '9,500,000' hoặc '9500000' thành số nguyên VND."""
+    digits = re.sub(r"[^\d]", "", str(value))
+    return int(digits) if digits else 0
+
+
+def parse_ram_gb(value: object) -> int:
+    """Chuyển '16GB', '8GB unified memory' thành 16, 8."""
+    number = first_number(value)
+    return int(number) if number is not None else 0
+
+
+def parse_storage_gb(value: object) -> int:
+    """Chuyển '512GB SSD', '1TB SSD' thành 512, 1024."""
+    text = str(value).upper()
+    match = re.search(r"(\d+(?:[.,]\d+)?)\s*(TB|GB)", text)
+    if not match:
+        return 0
+
+    amount = float(match.group(1).replace(",", "."))
+    if match.group(2) == "TB":
+        return int(round(amount * 1024))
+    return int(round(amount))
+
+
+def parse_weight_kg(value: object) -> float:
+    """Chuyển '1.7 kg' thành 1.7."""
+    number = first_number(value)
+    return float(number) if number is not None else 0.0
+
+
+def parse_battery_min_hours(value: object) -> int:
+    """Chuyển '~6 hours', '~10–15 hours', '~1–2 days' thành số giờ tối thiểu."""
+    text = str(value).lower().replace("–", "-").replace("—", "-")
+    number = first_number(text)
+    if number is None:
+        return 0
+    if "day" in text:
+        number *= 24
+    return int(round(number))
+
+
+def parse_camera_mp(value: object) -> int:
+    """Chuyển '200MP OIS main camera' thành 200."""
+    match = re.search(r"(\d+(?:[.,]\d+)?)\s*MP", str(value), re.IGNORECASE)
+    if not match:
+        return 0
+    return int(round(float(match.group(1).replace(",", "."))))
+
+
+def parse_battery_mah(value: object) -> int:
+    """Chuyển '5000mAh' hoặc '~3227mAh' thành 5000, 3227."""
+    match = re.search(r"(\d+(?:[.,]\d+)?)\s*mAh", str(value), re.IGNORECASE)
+    if not match:
+        return 0
+    return int(round(float(match.group(1).replace(",", "."))))
+
+
+def parse_charging_w(value: object) -> int:
+    """Chuyển '67W wired' thành 67; trả về 0 nếu không ghi công suất."""
+    match = re.search(r"(\d+(?:[.,]\d+)?)\s*W\b", str(value), re.IGNORECASE)
+    if not match:
+        return 0
+    return int(round(float(match.group(1).replace(",", "."))))
+
+
+def load_csv_documents(data_dir: Path) -> list[Document]:
+    """Đọc mọi file CSV trong data và tạo một Document cho mỗi sản phẩm."""
+    documents: dict[str, Document] = {}
+
+    for csv_file in sorted(data_dir.rglob("*.csv")):
+        with csv_file.open(encoding="utf-8-sig", newline="") as file:
+            # Bắt đầu từ dòng 2 vì dòng 1 là header.
+            for line_number, row in enumerate(csv.DictReader(file), start=2):
+                content = (row.get("rag_document") or "").strip()
+                if not content:
+                    continue
+
+                # Ưu tiên id trong CSV; nếu thiếu thì tạo id tạm để không mất dữ liệu.
+                product_id = (row.get("id") or "").strip()
+                if not product_id:
+                    product_id = f"{csv_file.stem}_{line_number}"
+
+                # Metadata kiểu số là bắt buộc để ChromaDB lọc được bằng $lte/$gte.
+                metadata = {
+                    "source": str(csv_file),
+                    "id": product_id,
+                    "category": (row.get("category") or "").strip(),
+                    "brand": (row.get("brand") or "").strip(),
+                    "model": (row.get("model") or "").strip(),
+                    "price_vnd": parse_price_vnd(row.get("estimated_price_vnd")),
+                    "price_display_vnd": (row.get("price_display_vnd") or "").strip(),
+                    "ram_gb": parse_ram_gb(row.get("ram")),
+                    "storage_gb": parse_storage_gb(row.get("storage")),
+                    "weight_kg": parse_weight_kg(row.get("weight")),
+                    "battery_min_h": parse_battery_min_hours(
+                        row.get("estimated_battery_life")
+                    ),
+                    "camera_mp": parse_camera_mp(row.get("camera")),
+                    "battery_mah": parse_battery_mah(row.get("battery_capacity")),
+                    "charging_w": parse_charging_w(row.get("charging")),
+                }
+
+                # Dùng dict theo id để tránh lỗi trùng ID khi có nhiều file CSV.
+                if product_id in documents:
+                    print(f"  ! Trùng id {product_id} trong {csv_file.name}, ghi đè.")
+                documents[product_id] = Document(
+                    page_content=content,
+                    metadata=metadata,
+                )
+
+    return list(documents.values())
+
+
+def build_index(
+    documents: list[Document],
+    model: SentenceTransformer,
+) -> chromadb.Collection:
+    """Tạo lại collection và ghi toàn bộ document kèm vector vào ChromaDB."""
+    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+
+    # Collection cũ có thể đang dùng L2 hoặc metadata kiểu chuỗi.
+    # Phải xóa và tạo lại vì hnsw:space không đổi được tại chỗ.
+    try:
+        client.delete_collection(COLLECTION_NAME)
+        print(f"Đã xóa collection cũ '{COLLECTION_NAME}'.")
+    except NotFoundError:
+        print(f"Chưa có collection '{COLLECTION_NAME}', sẽ tạo mới.")
+
+    collection = client.create_collection(
+        name=COLLECTION_NAME,
+        # Cosine phù hợp với embedding đã normalize của E5.
+        metadata={"hnsw:space": "cosine"},
+    )
+
+    for start in range(0, len(documents), BATCH_SIZE):
+        batch = documents[start : start + BATCH_SIZE]
+
+        # E5 yêu cầu tiền tố "passage: " cho dữ liệu được index.
+        texts = [f"passage: {doc.page_content}" for doc in batch]
+        embeddings = model.encode(
+            texts,
+            normalize_embeddings=True,
+            batch_size=32,
+            show_progress_bar=False,
+        ).tolist()
+
+        collection.upsert(
+            ids=[doc.metadata["id"] for doc in batch],
+            documents=[doc.page_content for doc in batch],
+            metadatas=[doc.metadata for doc in batch],
+            embeddings=embeddings,
+        )
+        print(f"  Đã index {min(start + BATCH_SIZE, len(documents))}/{len(documents)}")
+
+    return collection
+
+
+def verify_index(collection: chromadb.Collection, documents: list[Document]) -> None:
+    """In vài thông tin để kiểm tra index đã đúng chưa."""
+    print(f"\nTổng số document trong collection: {collection.count()}")
+
+    config = collection.configuration_json
+    space = config.get("hnsw", {}).get("space") if isinstance(config, dict) else None
+    print(f"Không gian vector (hnsw:space): {space}")
+
+    if documents:
+        sample = collection.get(
+            ids=[documents[0].metadata["id"]],
+            include=["metadatas"],
+        )
+        print(f"Metadata mẫu: {sample['metadatas'][0]}")
+
+    # Kiểm tra filter số: laptop có giá tối đa 10 triệu.
+    # Kỳ vọng: LAP001 (9.5 triệu) và LAP025 (10 triệu).
+    result = collection.get(
+        where={
+            "$and": [
+                {"category": {"$eq": "laptop"}},
+                {"price_vnd": {"$lte": 10_000_000}},
+            ]
+        },
+        include=["metadatas"],
+    )
+    print(f"Laptop <= 10 triệu: {sorted(result['ids'])}")
+
+
+def main() -> None:
+    print(f"Đọc dữ liệu CSV từ: {DATA_DIR}")
+    documents = load_csv_documents(DATA_DIR)
+
+    if not documents:
+        raise SystemExit(
+            "Không tìm thấy document nào. Kiểm tra data/*.csv và cột rag_document."
+        )
+
+    print(f"Đã nạp {len(documents)} document sản phẩm.")
+
+    model = SentenceTransformer(EMBEDDING_MODEL)
+    collection = build_index(documents, model)
+
+    verify_index(collection, documents)
+    print("\nHoàn tất. Collection đã sẵn sàng cho bước retrieval.")
+
+
+if __name__ == "__main__":
+    main()
