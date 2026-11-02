@@ -1,13 +1,178 @@
-#RAG Chatbot
+# RAG Chatbot tư vấn sản phẩm
 
-## Topic
+Đồ án xây dựng chatbot tư vấn laptop và điện thoại bằng tiếng Việt, sử dụng **Retrieval-Augmented Generation (RAG)**.
 
-Vietnamese product consultation chatbot using
-Large Language Model (LLM) and Retrieval-Augmented Generation (RAG).
+Chương trình tìm sản phẩm phù hợp trong dữ liệu có sẵn trước, sau đó dùng Gemini để tạo câu tư vấn. Cách làm này giúp hạn chế việc mô hình tự bịa tên, giá hoặc cấu hình sản phẩm.
 
-## Goal
+## Luồng hoạt động
 
-Build a chatbot that can retrieve product information
-from a product knowledge base and use an LLM to generate
-accurate responses.
+```text
+Câu hỏi người dùng
+    -> tách điều kiện loại sản phẩm và giá
+    -> ChromaDB lọc và tìm tối đa 3 sản phẩm gần nghĩa nhất
+    -> Gemini viết câu tư vấn từ các sản phẩm đã tìm được
+    -> hiển thị kết quả trên terminal
+```
 
+Filter cứng luôn chạy trước Gemini. Vì vậy, Gemini không phải thành phần quyết định sản phẩm có đúng loại và đúng giới hạn giá hay không.
+
+## Chức năng hiện có
+
+- Tư vấn hai nhóm sản phẩm: laptop và smartphone.
+- Hiểu điều kiện giá `<`, `<=`, `>` và `>=`.
+- Hỗ trợ một số cách hỏi có dấu và không dấu, ví dụ:
+  - `laptop dưới 15 triệu`
+  - `laptop không quá 10 triệu`
+  - `điện thoại trên 20 triệu`
+  - `dien thoai tren 20 trieu`
+- Tìm kiếm ngữ nghĩa bằng embedding tiếng Việt.
+- Lưu vector trong ChromaDB để không phải index lại sau mỗi lần chạy.
+- Dùng Gemini để giải thích ngắn gọn lý do đề xuất.
+- Không gọi Gemini khi không tìm thấy sản phẩm.
+- Cache câu trả lời trong cùng một phiên chạy để giảm số request API.
+- Có test tự động và bộ 30 câu hỏi đánh giá RAG.
+
+## Công nghệ sử dụng
+
+- Python 3.11
+- ChromaDB
+- Sentence Transformers
+- Embedding model `intfloat/multilingual-e5-small`
+- Gemini API với model mặc định `gemini-3.5-flash`
+- `python-dotenv`
+
+## Cấu trúc chính
+
+```text
+DATN/
+├── data/                       # Dữ liệu CSV sản phẩm, không đưa lên Git
+├── chroma_db/                  # Vector database, được tạo từ dữ liệu CSV
+├── source/
+│   ├── build_index.py          # Đọc CSV và xây lại ChromaDB
+│   ├── query.py                # Filter, retrieval và gọi Gemini
+│   ├── test_filters.py         # Test tự động, không gọi API thật
+│   └── evaluate_rag.py         # Chạy 30 câu đánh giá local
+├── .env.example                # Mẫu cấu hình Gemini
+├── BO_DANH_GIA_RAG.md          # Bộ câu hỏi và kết quả đánh giá
+├── TIEN_DO_DO_AN.md            # Tiến độ và hướng phát triển
+└── README.md
+```
+
+`source/app.py` là file thử nghiệm cũ, không dùng cho luồng hỏi đáp hiện tại.
+
+## Cài đặt trên Windows
+
+Mở PowerShell tại thư mục dự án.
+
+### 1. Tạo và kích hoạt môi trường ảo
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+Nếu PowerShell chặn script kích hoạt, vẫn có thể dùng trực tiếp `.\.venv\Scripts\python.exe` trong các lệnh phía dưới.
+
+### 2. Cài thư viện
+
+```powershell
+python -m pip install chromadb sentence-transformers langchain-core python-dotenv google-genai
+```
+
+### 3. Cấu hình Gemini
+
+Sao chép file cấu hình mẫu:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Mở `.env` và thay giá trị mẫu bằng API key của bạn:
+
+```dotenv
+GEMINI_API_KEY=YOUR_GEMINI_API_KEY
+GEMINI_MODEL=gemini-3.5-flash
+```
+
+Không chia sẻ hoặc commit file `.env`. File này đã được thêm vào `.gitignore`.
+
+## Chuẩn bị dữ liệu và ChromaDB
+
+Đặt file CSV sản phẩm vào thư mục `data/`. Dữ liệu cần có cột `rag_document` và các cột thông tin sản phẩm mà `source/build_index.py` sử dụng.
+
+Tạo ChromaDB lần đầu hoặc xây lại sau khi dữ liệu thay đổi:
+
+```powershell
+.\.venv\Scripts\python.exe source\build_index.py
+```
+
+Không cần chạy lệnh này mỗi lần đặt câu hỏi. Nếu dữ liệu CSV không thay đổi, chương trình sẽ dùng lại database trong `chroma_db/`.
+
+## Chạy chương trình
+
+```powershell
+.\.venv\Scripts\python.exe source\query.py
+```
+
+Ví dụ câu hỏi:
+
+```text
+laptop cho sinh viên dưới 15 triệu
+điện thoại trên 20 triệu
+smartphone trên 30 triệu
+```
+
+Gõ `exit` để thoát.
+
+## Request Gemini
+
+- Chỉ khởi động chương trình: **0 request**.
+- Một câu hỏi mới có sản phẩm phù hợp: thường **1 request**.
+- Câu hỏi không có sản phẩm phù hợp: **0 request**.
+- Hỏi lại đúng câu trong cùng phiên chạy: **0 request** nhờ cache.
+- Cache hiện chưa được lưu sau khi tắt chương trình.
+
+Không nên chạy hàng loạt câu hỏi qua Gemini khi tài khoản có quota thấp.
+
+## Kiểm thử không tốn API
+
+Chạy toàn bộ test tự động:
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m unittest source.test_filters -v
+```
+
+Các test Gemini sử dụng mock, không gửi request thật.
+
+Chạy bộ 30 câu đánh giá filter và retrieval:
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m source.evaluate_rag
+```
+
+Kết quả gần nhất:
+
+- Test tự động: **19/19 đạt**.
+- Đánh giá filter và retrieval local: **30/30 câu đạt**.
+- Số request Gemini dùng cho lần đánh giá local: **0**.
+
+Chi tiết nằm trong [Bộ đánh giá RAG](BO_DANH_GIA_RAG.md).
+
+## Giới hạn hiện tại
+
+- Filter mới hỗ trợ loại sản phẩm và một điều kiện giá.
+- Chưa lọc theo hãng, RAM, bộ nhớ hoặc khoảng giá như “từ 10 đến 15 triệu”.
+- Chưa có giao diện web và lịch sử hội thoại.
+- Chất lượng lời tư vấn Gemini vẫn cần được đánh giá thủ công theo từng đợt nhỏ.
+
+## Hướng phát triển
+
+1. Thêm chế độ chỉ tìm kiếm local, không gọi Gemini.
+2. Đánh giá câu trả lời Gemini theo từng đợt nhỏ để tiết kiệm quota.
+3. Bổ sung filter hãng, RAM, bộ nhớ và khoảng giá.
+4. Mở rộng nguồn dữ liệu ngoài CSV.
+5. Xây dựng giao diện và lưu lịch sử hội thoại sau khi phần RAG ổn định.
+
+Xem trạng thái chi tiết tại [Tiến độ đồ án](TIEN_DO_DO_AN.md).
