@@ -1,6 +1,6 @@
 # TIẾN ĐỘ ĐỒ ÁN RAG TƯ VẤN SẢN PHẨM
 
-> Cập nhật gần nhất: 03/11/2026
+> Cập nhật gần nhất: 05/11/2026
 
 ## 1. Mục tiêu
 
@@ -41,9 +41,15 @@ Hàm `extract_filter()` trong `source/query.py` hiện hỗ trợ:
 
 - Loại sản phẩm: `laptop` và `smartphone`/`điện thoại`.
 - Giá với bốn toán tử riêng: `<`, `<=`, `>` và `>=`.
+- Khoảng giá inclusive, ví dụ `từ 10 đến 15 triệu`.
+- 19 hãng hiện có trong dữ liệu, không phân biệt chữ hoa/thường.
+- RAM chính xác với `RAM 16GB` hoặc `16GB RAM`.
+- Bộ nhớ chính xác với `SSD 512GB`, `512GB SSD` hoặc `bộ nhớ 256GB`; `1TB` được đổi thành `1024GB`.
 - Câu tiếng Việt có dấu và không dấu.
 
 Ví dụ: `điện thoại trên 20 triệu` được đổi thành điều kiện smartphone có giá lớn hơn 20.000.000 VND. Filter được áp dụng trước tìm kiếm ngữ nghĩa nên kết quả không được sai loại hoặc vượt giới hạn giá.
+
+Câu hỏi có intent về pin được bổ sung từ khóa tiếng Anh trước khi tạo embedding để phù hợp với `rag_document` hiện tại. Câu hỏi gốc vẫn được giữ nguyên cho filter và Gemini.
 
 ### Gemini
 
@@ -57,10 +63,11 @@ Ví dụ: `điện thoại trên 20 triệu` được đổi thành điều ki�
 
 ### Kiểm thử
 
-- `source/test_filters.py` có 19 test cho filter, dữ liệu thật trong ChromaDB, prompt, lỗi API và cache.
+- `source/test_filters.py` có 46 test cho filter, mở rộng truy vấn, dữ liệu thật trong ChromaDB, đánh giá semantic, prompt, lỗi API và cache.
 - Các test Gemini đều dùng mock, không gửi request thật.
 - `source/evaluate_rag.py` chạy bộ 30 câu trong `BO_DANH_GIA_RAG.md` bằng embedding và ChromaDB, không gọi Gemini.
-- Kết quả gần nhất: 19/19 test tự động đạt và 30/30 câu đánh giá local đạt.
+- Kết quả gần nhất: 46/46 test tự động đạt; filter/khả dụng đạt 30/30 câu.
+- Retrieval semantic đạt 6/6 câu, Precision@3 là 77,8%.
 - Chưa chạy Gemini cho toàn bộ 30 câu vì 20 câu có kết quả sẽ tốn 20 request API.
 - Người dùng đã thử thủ công một câu dưới 20 triệu; filter và câu tư vấn Gemini đều đúng.
 
@@ -107,8 +114,8 @@ Không dùng `source/app.py` cho luồng hỏi đáp hiện tại vì đây là 
 
 ## 6. Giới hạn hiện tại
 
-- Filter mới hỗ trợ loại sản phẩm và một điều kiện giá.
-- Chưa hỗ trợ filter RAM, bộ nhớ, hãng hoặc khoảng giá như “từ 10 đến 15 triệu”.
+- Filter hỗ trợ loại sản phẩm, hãng, giá, RAM và bộ nhớ.
+- RAM và bộ nhớ chỉ hỗ trợ giá trị chính xác; con số `GB` không có từ khóa sẽ không được tự đoán.
 - Chưa có giao diện web và lịch sử hội thoại.
 - Cache Gemini chỉ tồn tại trong RAM, chưa lưu qua lần khởi động sau.
 - Bộ đánh giá local kiểm tra filter và retrieval; chất lượng lời tư vấn Gemini vẫn cần chấm thủ công theo từng đợt nhỏ để tiết kiệm quota.
@@ -118,7 +125,7 @@ Không dùng `source/app.py` cho luồng hỏi đáp hiện tại vì đây là 
 1. Thêm chế độ chỉ tìm kiếm local để có thể thử câu hỏi mà chắc chắn không gọi Gemini.
 2. Chạy thử Gemini theo từng đợt nhỏ, tối đa 5 câu, rồi ghi kết quả vào `BO_DANH_GIA_RAG.md`.
 3. Kiểm tra chất lượng retrieval cho các nhu cầu như sinh viên, gaming, camera và pin.
-4. Sau khi phần hiện tại ổn định, bổ sung filter hãng, RAM, bộ nhớ và khoảng giá; mỗi filter mới phải có test.
+4. Chỉ mở rộng thêm toán tử cho RAM/bộ nhớ khi có câu hỏi đánh giá và nhu cầu rõ ràng.
 5. Cuối cùng mới làm giao diện và lưu lịch sử hội thoại.
 
 ## 8. Lưu ý cho agent tiếp theo

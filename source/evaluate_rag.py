@@ -14,6 +14,7 @@ from source.query import (
 )
 
 EVALUATION_FILE = Path(__file__).resolve().parents[1] / "BO_DANH_GIA_RAG.md"
+MIN_RELEVANT_IN_TOP_3 = 2
 
 
 def matches_filter(where: dict | None, metadata: dict) -> bool:
@@ -40,17 +41,58 @@ def matches_filter(where: dict | None, metadata: dict) -> bool:
     raise ValueError(f"Toán tử chưa được hỗ trợ: {operator}")
 
 
-def load_questions() -> list[tuple[int, str, bool]]:
-    """Đọc câu hỏi và trạng thái có/không kết quả từ bảng Markdown."""
+def parse_expected_ids(value: str) -> frozenset[str]:
+    """Đổi ô ID trong bảng Markdown thành tập ID dùng làm đáp án."""
+    cleaned_value = value.strip().strip("`").strip()
+    if cleaned_value == "-":
+        return frozenset()
+    return frozenset(
+        product_id.strip()
+        for product_id in cleaned_value.split(",")
+        if product_id.strip()
+    )
+
+
+def load_questions() -> list[tuple[int, str, bool, frozenset[str]]]:
+    """Đọc câu hỏi, kết quả mong đợi và ID liên quan từ Markdown."""
     questions = []
     for line in EVALUATION_FILE.read_text(encoding="utf-8").splitlines():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if cells and cells[0].isdigit():
+            if len(cells) < 6:
+                raise ValueError(
+                    f"Dòng đánh giá {cells[0]} thiếu cột ID sản phẩm liên quan."
+                )
             number = int(cells[0])
             question = cells[1].strip("`")
             expected_has_results = not cells[3].startswith("Không")
-            questions.append((number, question, expected_has_results))
+            expected_ids = parse_expected_ids(cells[4])
+            if expected_ids and len(expected_ids) < MIN_RELEVANT_IN_TOP_3:
+                raise ValueError(
+                    f"Câu {number} cần ít nhất {MIN_RELEVANT_IN_TOP_3} ID đáp án."
+                )
+            questions.append(
+                (number, question, expected_has_results, expected_ids)
+            )
     return questions
+
+
+def evaluate_semantic_retrieval(
+    products: list[dict],
+    expected_ids: frozenset[str],
+    minimum_relevant: int = MIN_RELEVANT_IN_TOP_3,
+) -> tuple[int, bool | None]:
+    """Đếm sản phẩm liên quan; trả về None nếu câu không chấm semantic."""
+    if not expected_ids:
+        return 0, None
+
+    retrieved_ids = {
+        product["metadata"].get("id")
+        for product in products
+        if product["metadata"].get("id")
+    }
+    relevant_count = len(retrieved_ids & expected_ids)
+    return relevant_count, relevant_count >= minimum_relevant
 
 
 def main() -> None:
@@ -61,10 +103,14 @@ def main() -> None:
     )
     embedding_model = SentenceTransformer(EMBEDDING_MODEL)
 
-    passed = 0
+    filter_passed = 0
+    semantic_passed = 0
+    semantic_total = 0
+    semantic_relevant_products = 0
+    semantic_retrieved_products = 0
     expected_gemini_requests = 0
 
-    for number, question, expected_has_results in questions:
+    for number, question, expected_has_results, expected_ids in questions:
         where = extract_filter(question)
         products = retrieve_products(
             collection=collection,
@@ -77,15 +123,44 @@ def main() -> None:
         hard_filter_ok = all(
             matches_filter(where, product["metadata"]) for product in products
         )
-        status = availability_ok and hard_filter_ok
-        passed += int(status)
+        filter_status = availability_ok and hard_filter_ok
+        filter_passed += int(filter_status)
         expected_gemini_requests += int(bool(products))
 
-        models = [product["metadata"]["model"] for product in products]
-        label = "ĐẠT" if status else "LỖI"
-        print(f"{number:02d}. {label} | {len(products)} kết quả | {models}")
+        relevant_count, semantic_status = evaluate_semantic_retrieval(
+            products,
+            expected_ids,
+        )
+        if semantic_status is not None:
+            semantic_total += 1
+            semantic_passed += int(semantic_status)
+            semantic_relevant_products += relevant_count
+            semantic_retrieved_products += len(products)
 
-    print(f"\nTổng kết local: {passed}/{len(questions)} câu đạt")
+        models = [product["metadata"]["model"] for product in products]
+        filter_label = "ĐẠT" if filter_status else "LỖI"
+        semantic_label = ""
+        if semantic_status is not None:
+            semantic_result = "ĐẠT" if semantic_status else "CHƯA ĐẠT"
+            semantic_label = (
+                f" | semantic {relevant_count}/{len(products)} {semantic_result}"
+            )
+        print(
+            f"{number:02d}. filter {filter_label}{semantic_label} "
+            f"| {len(products)} kết quả | {models}"
+        )
+
+    print(f"\nFilter/khả dụng: {filter_passed}/{len(questions)} câu đạt")
+    print(f"Semantic top 3: {semantic_passed}/{semantic_total} câu đạt")
+    if semantic_retrieved_products:
+        precision_at_3 = (
+            semantic_relevant_products / semantic_retrieved_products * 100
+        )
+        print(
+            "Precision@3 semantic: "
+            f"{semantic_relevant_products}/{semantic_retrieved_products} "
+            f"= {precision_at_3:.1f}%"
+        )
     print(
         "Số request Gemini nếu chạy end-to-end: "
         f"{expected_gemini_requests}"

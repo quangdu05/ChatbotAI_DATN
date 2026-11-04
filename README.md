@@ -20,6 +20,10 @@ Filter cứng luôn chạy trước Gemini. Vì vậy, Gemini không phải thà
 
 - Tư vấn hai nhóm sản phẩm: laptop và smartphone.
 - Hiểu điều kiện giá `<`, `<=`, `>` và `>=`.
+- Lọc theo 19 hãng đang có trong dữ liệu, không phân biệt chữ hoa/thường.
+- Lọc khoảng giá inclusive như `từ 10 đến 15 triệu`.
+- Lọc RAM chính xác với `RAM 16GB` hoặc `16GB RAM`.
+- Lọc bộ nhớ chính xác với `SSD 512GB`, `512GB SSD` hoặc `bộ nhớ 256GB`; `1TB` được đổi thành `1024GB`.
 - Hỗ trợ một số cách hỏi có dấu và không dấu, ví dụ:
   - `laptop dưới 15 triệu`
   - `laptop không quá 10 triệu`
@@ -30,6 +34,7 @@ Filter cứng luôn chạy trước Gemini. Vì vậy, Gemini không phải thà
 - Dùng Gemini để giải thích ngắn gọn lý do đề xuất.
 - Không gọi Gemini khi không tìm thấy sản phẩm.
 - Cache câu trả lời trong cùng một phiên chạy để giảm số request API.
+- Mở rộng truy vấn về pin bằng từ khóa tiếng Anh để khớp dữ liệu sản phẩm hiện tại.
 - Có test tự động và bộ 30 câu hỏi đánh giá RAG.
 
 ## Công nghệ sử dụng
@@ -154,16 +159,18 @@ $env:HF_HUB_OFFLINE='1'
 
 Kết quả gần nhất:
 
-- Test tự động: **19/19 đạt**.
-- Đánh giá filter và retrieval local: **30/30 câu đạt**.
+- Test tự động: **46/46 đạt**.
+- Đánh giá filter và khả dụng local: **30/30 câu đạt**.
+- Retrieval semantic top 3: **6/6 câu đạt**, Precision@3 **77,8%**.
 - Số request Gemini dùng cho lần đánh giá local: **0**.
 
 Chi tiết nằm trong [Bộ đánh giá RAG](BO_DANH_GIA_RAG.md).
 
 ## Giới hạn hiện tại
 
-- Filter mới hỗ trợ loại sản phẩm và một điều kiện giá.
-- Chưa lọc theo hãng, RAM, bộ nhớ hoặc khoảng giá như “từ 10 đến 15 triệu”.
+- Filter hỗ trợ loại sản phẩm, hãng, giá, RAM và bộ nhớ.
+- RAM và bộ nhớ mới hỗ trợ giá trị chính xác; chưa hỗ trợ `<`, `<=`, `>` hoặc `>=`.
+- Một con số như `16GB` đứng riêng sẽ không được đoán là RAM hay bộ nhớ.
 - Chưa có giao diện web và lịch sử hội thoại.
 - Chất lượng lời tư vấn Gemini vẫn cần được đánh giá thủ công theo từng đợt nhỏ.
 
@@ -171,7 +178,7 @@ Chi tiết nằm trong [Bộ đánh giá RAG](BO_DANH_GIA_RAG.md).
 
 1. Thêm chế độ chỉ tìm kiếm local, không gọi Gemini.
 2. Đánh giá câu trả lời Gemini theo từng đợt nhỏ để tiết kiệm quota.
-3. Bổ sung filter hãng, RAM, bộ nhớ và khoảng giá.
+3. Đánh giá câu trả lời Gemini theo từng đợt nhỏ trước khi mở rộng thêm filter.
 4. Mở rộng nguồn dữ liệu ngoài CSV.
 5. Xây dựng giao diện và lưu lịch sử hội thoại sau khi phần RAG ổn định.
 
