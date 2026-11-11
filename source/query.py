@@ -239,7 +239,10 @@ def build_prompt(question: str, products: list[dict]) -> str:
 Quy tắc bắt buộc:
 - Chỉ sử dụng thông tin trong phần DỮ LIỆU SẢN PHẨM bên dưới.
 - Không tự tạo tên sản phẩm, giá, cấu hình hoặc tính năng.
-- Giải thích ngắn gọn vì sao mỗi đề xuất phù hợp với câu hỏi.
+- Đánh giá lần lượt tất cả sản phẩm được cung cấp, không được bỏ qua sản phẩm nào.
+- Với mỗi sản phẩm, ghi rõ "Phù hợp" hoặc "Không ưu tiên" so với nhu cầu trong câu hỏi.
+- Nếu sản phẩm không phù hợp nhu cầu, phải cảnh báo ngắn gọn lý do và không trình bày nó như một đề xuất.
+- Với sản phẩm phù hợp, giải thích ngắn gọn lý do đề xuất.
 - Nếu dữ liệu chưa đủ để kết luận, phải nói rõ điều đó.
 - Không thay đổi hoặc bỏ qua giới hạn giá và loại sản phẩm trong câu hỏi.
 

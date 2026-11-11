@@ -1,10 +1,10 @@
 # TIẾN ĐỘ ĐỒ ÁN RAG TƯ VẤN SẢN PHẨM
 
-> Cập nhật gần nhất: 05/11/2026
+> Cập nhật gần nhất: 12/11/2026
 
 ## 1. Mục tiêu
 
-Xây dựng chương trình tư vấn laptop và điện thoại bằng tiếng Việt theo mô hình RAG.
+Xây dựng chương trình tư vấn laptop, điện thoại và tablet bằng tiếng Việt theo mô hình RAG.
 
 Luồng xử lý hiện tại:
 
@@ -21,7 +21,8 @@ Filter cứng quyết định loại sản phẩm và giới hạn giá. Gemini 
 ## 2. Công nghệ đang dùng
 
 - Python 3.11 trong môi trường `.venv`.
-- Dữ liệu nguồn: `data/datasets all.csv`.
+- Dữ liệu legacy: `data/datasets all.csv`; dữ liệu mới đã kiểm định nằm trong
+  `data/canonical/`.
 - Vector database: ChromaDB lưu trong `chroma_db/`.
 - Embedding: `intfloat/multilingual-e5-small`.
 - LLM: Gemini, model mặc định `gemini-3.5-flash`.
@@ -66,7 +67,8 @@ Câu hỏi có intent về pin được bổ sung từ khóa tiếng Anh trướ
 - `source/test_filters.py` có 46 test cho filter, mở rộng truy vấn, dữ liệu thật trong ChromaDB, đánh giá semantic, prompt, lỗi API và cache.
 - Các test Gemini đều dùng mock, không gửi request thật.
 - `source/evaluate_rag.py` chạy bộ 30 câu trong `BO_DANH_GIA_RAG.md` bằng embedding và ChromaDB, không gọi Gemini.
-- Kết quả gần nhất: 46/46 test tự động đạt; filter/khả dụng đạt 30/30 câu.
+- Kết quả gần nhất của phần RAG legacy: 46/46 test filter/retrieval đạt;
+  filter/khả dụng đạt 30/30 câu.
 - Retrieval semantic đạt 6/6 câu, Precision@3 là 77,8%.
 - Chưa chạy Gemini cho toàn bộ 30 câu vì 20 câu có kết quả sẽ tốn 20 request API.
 - Người dùng đã thử thủ công một câu dưới 20 triệu; filter và câu tư vấn Gemini đều đúng.
@@ -136,3 +138,34 @@ Không dùng `source/app.py` cho luồng hỏi đáp hiện tại vì đây là 
 - Không xây lại ChromaDB nếu dữ liệu CSV chưa thay đổi.
 - Luôn chạy test local sau khi sửa filter, retrieval, prompt hoặc cache.
 - Bảo đảm filter cứng chạy trước Gemini; LLM không phải nguồn quyết định giá và category.
+
+## 9. Nâng cấp dữ liệu đang thực hiện
+
+- Đã nâng schema lên 2.2 cho laptop, smartphone và tablet. Laptop phải có ít
+  nhất thời lượng pin hoặc dung lượng pin Wh từ nguồn; không tự ước lượng số giờ.
+- Đã thêm validator cho trường bắt buộc, ID, giá, URL nguồn, ngày xác minh,
+  giá hết hạn và ID trùng.
+- Nguồn thông số chỉ được chấp nhận từ domain chính hãng; nguồn giá phải thuộc
+  hãng hoặc nhà bán lẻ trong allowlist.
+- Kết quả Tuần 1 ngày 12/11/2026: 57/57 test đạt, không gọi Gemini.
+- Audit legacy: 50/50 sản phẩm hiện tại còn thiếu dữ liệu của schema 2.0 và sẽ
+  được làm giàu trước khi xây index mới.
+- Mục tiêu dữ liệu mới: tổng 100 sản phẩm gồm 35 laptop, 35 smartphone và 30 tablet.
+- Cổng Tuần 2 đã đạt: 60/60 test; 3/3 mẫu thật của laptop, smartphone và tablet
+  qua strict validator; pipeline sinh `rag_document` tiếng Việt từ schema.
+- Tuần 3 đang thực hiện: đã thu thập 100 ứng viên giá từ FPT Shop, nhưng ứng
+  viên chưa mặc nhiên được phép index. Hiện có **24/100 sản phẩm canonical**:
+  10 laptop, 6 smartphone và 8 tablet; 24/24 qua strict validator.
+- Schema 2.2 lưu đúng SKU, trạng thái tồn kho và ngày kiểm tra tồn kho. Tồn kho
+  quá 7 ngày bị chặn. Build index chỉ đọc `data/canonical` và chỉ nhận
+  `in_stock`.
+- Audit live ngày 12/11/2026: 19 sản phẩm còn hàng được phép index, 5 laptop
+  hết hàng được giữ để truy vết nhưng bị loại khỏi RAG.
+- Batch Xiaomi/Huawei/Lenovo mới thêm 5 sản phẩm còn hàng. Một ứng viên Redmi
+  Pad đã bị loại vì cấu hình nhà bán lẻ mâu thuẫn với cấu hình hãng.
+- Batch laptop mới thêm 5 mẫu ASUS, Dell và Lenovo đang còn hàng, giúp tập mới
+  có đủ cả ba category để kiểm tra loader.
+- Toàn bộ **78/78 unit test đạt**, strict audit 24/24 đạt. Chưa gọi Gemini và
+  chưa rebuild ChromaDB.
+- Việc tiếp theo trong Tuần 3: bổ sung laptop đang còn hàng, tiếp tục xác minh
+  từng batch nhỏ đến đủ 100 canonical rồi mới đóng cổng tuần.

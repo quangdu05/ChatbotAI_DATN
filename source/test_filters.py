@@ -484,6 +484,13 @@ class GeminiRagTests(unittest.TestCase):
         self.assertIn("9500000", prompt_text)
         self.assertNotIn("duong-dan-khong-gui-cho-llm.csv", prompt_text)
 
+    def test_prompt_requires_evaluation_of_every_retrieved_product(self):
+        prompt_text = build_prompt("laptop dành cho dân văn phòng", self.products)
+
+        self.assertIn("không được bỏ qua sản phẩm nào", prompt_text)
+        self.assertIn('ghi rõ "Phù hợp" hoặc "Không ưu tiên"', prompt_text)
+        self.assertIn("phải cảnh báo ngắn gọn lý do", prompt_text)
+
     def test_generate_answer_calls_configured_model(self):
         client = MagicMock()
         client.interactions.create.return_value = SimpleNamespace(

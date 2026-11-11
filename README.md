@@ -103,7 +103,23 @@ Không chia sẻ hoặc commit file `.env`. File này đã được thêm vào `
 
 ## Chuẩn bị dữ liệu và ChromaDB
 
-Đặt file CSV sản phẩm vào thư mục `data/`. Dữ liệu cần có cột `rag_document` và các cột thông tin sản phẩm mà `source/build_index.py` sử dụng.
+Đặt dữ liệu đã xác minh vào `data/canonical/`. `source/build_index.py` chạy
+strict validator trước và chỉ index sản phẩm có `availability_status=in_stock`.
+File legacy hoặc staging không được đọc vào ChromaDB.
+
+Kiểm tra canonical data trước khi build:
+
+```powershell
+.\.venv\Scripts\python.exe -m source.validate_data --strict
+```
+
+Giá được kiểm tra tối đa 30 ngày và tồn kho tối đa 7 ngày. Với batch dùng giá
+FPT Shop, làm mới đúng SKU bằng:
+
+```powershell
+.\.venv\Scripts\python.exe -m source.refresh_retail_data `
+  data\staging\ten_batch.csv data\canonical\ten_batch.csv --update-staging
+```
 
 Tạo ChromaDB lần đầu hoặc xây lại sau khi dữ liệu thay đổi:
 
@@ -145,7 +161,7 @@ Chạy toàn bộ test tự động:
 
 ```powershell
 $env:HF_HUB_OFFLINE='1'
-.\.venv\Scripts\python.exe -m unittest source.test_filters -v
+.\.venv\Scripts\python.exe -m unittest discover -s source -p "test_*.py" -v
 ```
 
 Các test Gemini sử dụng mock, không gửi request thật.
@@ -159,7 +175,8 @@ $env:HF_HUB_OFFLINE='1'
 
 Kết quả gần nhất:
 
-- Test tự động: **46/46 đạt**.
+- Test tự động: **78/78 đạt** (bao gồm filter, retrieval, Gemini mock, schema,
+  collector, tồn kho và CLI Windows).
 - Đánh giá filter và khả dụng local: **30/30 câu đạt**.
 - Retrieval semantic top 3: **6/6 câu đạt**, Precision@3 **77,8%**.
 - Số request Gemini dùng cho lần đánh giá local: **0**.
@@ -173,6 +190,11 @@ Chi tiết nằm trong [Bộ đánh giá RAG](BO_DANH_GIA_RAG.md).
 - Một con số như `16GB` đứng riêng sẽ không được đoán là RAM hay bộ nhớ.
 - Chưa có giao diện web và lịch sử hội thoại.
 - Chất lượng lời tư vấn Gemini vẫn cần được đánh giá thủ công theo từng đợt nhỏ.
+- Dữ liệu schema 2.2 đang ở **24/100 sản phẩm đã xác minh**: 10 laptop,
+  6 smartphone và 8 tablet. Trong đó 19 sản phẩm còn hàng được phép index;
+  5 laptop hết hàng được giữ để truy vết nhưng không được phục vụ.
+- ChromaDB hiện vẫn dùng bộ legacy 50 sản phẩm. Chưa rebuild cho đến khi dữ liệu
+  mới đủ 100 sản phẩm và vượt toàn bộ cổng chất lượng.
 
 ## Hướng phát triển
 
@@ -183,3 +205,9 @@ Chi tiết nằm trong [Bộ đánh giá RAG](BO_DANH_GIA_RAG.md).
 5. Xây dựng giao diện và lưu lịch sử hội thoại sau khi phần RAG ổn định.
 
 Xem trạng thái chi tiết tại [Tiến độ đồ án](TIEN_DO_DO_AN.md).
+
+Schema bắt buộc, quy tắc nguồn và cách audit dữ liệu nằm tại
+[Schema dữ liệu sản phẩm](DATA_SCHEMA.md).
+
+URL và ngày xác minh của dữ liệu mới được ghi tại
+[Nhật ký nguồn dữ liệu](DATA_SOURCES.md).

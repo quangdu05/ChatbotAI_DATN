@@ -17,12 +17,14 @@ from chromadb.errors import NotFoundError
 from langchain_core.documents import Document
 from sentence_transformers import SentenceTransformer
 
+from source.data_schema import is_product_indexable, validate_product_rows
+
 
 # Lấy thư mục gốc project từ vị trí file build_index.py.
 BASE_DIR = Path(__file__).resolve().parents[1]
 
 # Thư mục chứa dữ liệu CSV và thư mục lưu vector database.
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = BASE_DIR / "data" / "canonical"
 CHROMA_DIR = BASE_DIR / "chroma_db"
 
 # Tên collection và model embedding dùng xuyên suốt project.
@@ -108,49 +110,64 @@ def parse_charging_w(value: object) -> int:
 
 
 def load_csv_documents(data_dir: Path) -> list[Document]:
-    """Đọc mọi file CSV trong data và tạo một Document cho mỗi sản phẩm."""
+    """Validate canonical CSV và chỉ tạo Document cho sản phẩm còn hàng."""
     documents: dict[str, Document] = {}
+    source_rows: list[tuple[Path, int, dict]] = []
 
     for csv_file in sorted(data_dir.rglob("*.csv")):
         with csv_file.open(encoding="utf-8-sig", newline="") as file:
-            # Bắt đầu từ dòng 2 vì dòng 1 là header.
             for line_number, row in enumerate(csv.DictReader(file), start=2):
-                content = (row.get("rag_document") or "").strip()
-                if not content:
-                    continue
+                source_rows.append((csv_file, line_number, row))
 
-                # Ưu tiên id trong CSV; nếu thiếu thì tạo id tạm để không mất dữ liệu.
-                product_id = (row.get("id") or "").strip()
-                if not product_id:
-                    product_id = f"{csv_file.stem}_{line_number}"
+    report = validate_product_rows([row for _, _, row in source_rows])
+    if not report.passed:
+        details = "\n".join(
+            f"{issue.product_id} | {issue.field}: {issue.message}"
+            for issue in report.issues
+        )
+        raise ValueError(f"Canonical data chưa đạt schema, không được build index:\n{details}")
 
-                # Metadata kiểu số là bắt buộc để ChromaDB lọc được bằng $lte/$gte.
-                metadata = {
-                    "source": str(csv_file),
-                    "id": product_id,
-                    "category": (row.get("category") or "").strip(),
-                    "brand": (row.get("brand") or "").strip(),
-                    "model": (row.get("model") or "").strip(),
-                    "price_vnd": parse_price_vnd(row.get("estimated_price_vnd")),
-                    "price_display_vnd": (row.get("price_display_vnd") or "").strip(),
-                    "ram_gb": parse_ram_gb(row.get("ram")),
-                    "storage_gb": parse_storage_gb(row.get("storage")),
-                    "weight_kg": parse_weight_kg(row.get("weight")),
-                    "battery_min_h": parse_battery_min_hours(
-                        row.get("estimated_battery_life")
-                    ),
-                    "camera_mp": parse_camera_mp(row.get("camera")),
-                    "battery_mah": parse_battery_mah(row.get("battery_capacity")),
-                    "charging_w": parse_charging_w(row.get("charging")),
-                }
+    for csv_file, line_number, row in source_rows:
+        if not is_product_indexable(row):
+            print(
+                f"  - Bỏ qua {row['id']} vì availability_status="
+                f"{row['availability_status']}"
+            )
+            continue
 
-                # Dùng dict theo id để tránh lỗi trùng ID khi có nhiều file CSV.
-                if product_id in documents:
-                    print(f"  ! Trùng id {product_id} trong {csv_file.name}, ghi đè.")
-                documents[product_id] = Document(
-                    page_content=content,
-                    metadata=metadata,
-                )
+        content = (row.get("rag_document") or "").strip()
+        if not content:
+            continue
+
+        product_id = (row.get("id") or "").strip()
+
+        # Metadata kiểu số là bắt buộc để ChromaDB lọc được bằng $lte/$gte.
+        metadata = {
+            "source": str(csv_file),
+            "id": product_id,
+            "category": (row.get("category") or "").strip(),
+            "brand": (row.get("brand") or "").strip(),
+            "model": (row.get("model") or "").strip(),
+            "price_vnd": parse_price_vnd(row.get("estimated_price_vnd")),
+            "price_display_vnd": (row.get("price_display_vnd") or "").strip(),
+            "ram_gb": parse_ram_gb(row.get("ram")),
+            "storage_gb": parse_storage_gb(row.get("storage")),
+            "weight_kg": parse_weight_kg(row.get("weight")),
+            "battery_min_h": parse_battery_min_hours(
+                row.get("estimated_battery_life")
+            ),
+            "camera_mp": parse_camera_mp(row.get("camera")),
+            "battery_mah": parse_battery_mah(row.get("battery_capacity")),
+            "charging_w": parse_charging_w(row.get("charging")),
+            "availability_status": row["availability_status"],
+            "availability_checked_at": row["availability_checked_at"],
+            "price_source_url": row["price_source_url"],
+        }
+
+        documents[product_id] = Document(
+            page_content=content,
+            metadata=metadata,
+        )
 
     return list(documents.values())
 
@@ -214,8 +231,7 @@ def verify_index(collection: chromadb.Collection, documents: list[Document]) -> 
         )
         print(f"Metadata mẫu: {sample['metadatas'][0]}")
 
-    # Kiểm tra filter số: laptop có giá tối đa 10 triệu.
-    # Kỳ vọng: LAP001 (9.5 triệu) và LAP025 (10 triệu).
+    # Smoke test filter số trên tập canonical hiện tại.
     result = collection.get(
         where={
             "$and": [
@@ -229,7 +245,7 @@ def verify_index(collection: chromadb.Collection, documents: list[Document]) -> 
 
 
 def main() -> None:
-    print(f"Đọc dữ liệu CSV từ: {DATA_DIR}")
+    print(f"Đọc canonical CSV từ: {DATA_DIR}")
     documents = load_csv_documents(DATA_DIR)
 
     if not documents:
