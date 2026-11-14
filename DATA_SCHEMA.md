@@ -46,7 +46,7 @@ không bắt buộc có `graphics`; ô trống này không phải lỗi dữ li�
 - Trạng thái tồn kho hợp lệ: `in_stock`, `out_of_stock`, `preorder`,
   `discontinued`.
 - Chỉ sản phẩm `in_stock` được đưa vào ChromaDB. Các trạng thái khác vẫn được
-  giữ trong canonical CSV để truy vết nhưng không được tư vấn.
+  giữ trong SQLite để truy vết nhưng không được tư vấn.
 - Dữ liệu thiếu trường bắt buộc hoặc có nguồn không hợp lệ không được index.
 - Không dùng Gemini để đoán hoặc tự điền thông số.
 
@@ -60,6 +60,16 @@ lẻ mới phải bổ sung domain và test tương ứng.
 - Tablet: `TAB001`, `TAB002`, ...
 
 ID phải duy nhất trên toàn bộ tập dữ liệu.
+
+## Lưu trữ SQLite
+
+- `data/products.db` là nguồn dữ liệu chính sau khi CSV đã được kiểm định.
+- Bảng `products` lưu trạng thái mới nhất của đủ 33 trường schema 2.2.
+- `id`, SKU nguồn và cặp hãng–model phải duy nhất.
+- Bảng `price_availability_history` lưu snapshot giá/tồn kho và không tạo lại
+  snapshot giống hệt.
+- Bảng `schema_migrations` ghi phiên bản schema database.
+- Import là transaction fail-closed: một dòng lỗi sẽ rollback toàn batch.
 
 ## Cách kiểm tra
 
@@ -87,6 +97,20 @@ Làm mới giá và tồn kho từ FPT trước khi chuẩn hóa một batch:
 
 Lệnh sẽ dừng cả batch nếu không ghép được đúng SKU, không lấy được giá, hoặc
 có bất kỳ dòng nào không đạt schema.
+
+Nhập canonical vào SQLite và kiểm tra nguồn dữ liệu chính:
+
+```powershell
+.\.venv\Scripts\python.exe -m source.database init
+.\.venv\Scripts\python.exe -m source.database import-canonical data\canonical
+.\.venv\Scripts\python.exe -m source.database validate
+```
+
+Xuất backup CSV khi cần bàn giao:
+
+```powershell
+.\.venv\Scripts\python.exe -m source.database export data\exports\products.csv
+```
 
 Test schema và toàn bộ RAG không gọi Gemini:
 

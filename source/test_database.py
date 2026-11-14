@@ -1,0 +1,181 @@
+"""Kiểm thử SQLite là nguồn dữ liệu chính của catalog."""
+
+from __future__ import annotations
+
+import csv
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
+
+from source.database import (
+    export_database,
+    import_canonical_directory,
+    import_product_rows,
+    initialize_database,
+    load_product_rows,
+    validate_database,
+)
+from source.test_data_quality import complete_product
+
+
+def database_product(product_id: str, *, model_number: int = 1) -> dict:
+    row = complete_product("tablet", product_id)
+    today = date.today().isoformat()
+    row.update(
+        {
+            "brand": f"Brand {model_number}",
+            "model": f"Model {model_number}",
+            "price_source_product_id": f"SKU-{model_number:03d}",
+            "spec_verified_at": today,
+            "price_checked_at": today,
+            "availability_checked_at": today,
+        }
+    )
+    return row
+
+
+class DatabaseSchemaTests(unittest.TestCase):
+    def test_init_is_idempotent_and_preserves_products(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            database_path = Path(temporary_dir) / "products.db"
+            initialize_database(database_path)
+            import_product_rows([database_product("TAB301")], database_path)
+
+            initialize_database(database_path)
+
+            rows = load_product_rows(database_path)
+            self.assertEqual([row["id"] for row in rows], ["TAB301"])
+            with closing(sqlite3.connect(database_path)) as connection:
+                versions = connection.execute(
+                    "SELECT version FROM schema_migrations"
+                ).fetchall()
+            self.assertEqual(versions, [(1,)])
+
+    def test_import_is_atomic_when_one_row_is_invalid(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            database_path = Path(temporary_dir) / "products.db"
+            original = database_product("TAB301", model_number=1)
+            import_product_rows([original], database_path)
+            invalid = database_product("TAB303", model_number=3)
+            invalid["spec_source_url"] = "https://untrusted.example/spec"
+
+            with self.assertRaisesRegex(ValueError, "spec_source_url"):
+                import_product_rows(
+                    [database_product("TAB302", model_number=2), invalid],
+                    database_path,
+                )
+
+            self.assertEqual(
+                [row["id"] for row in load_product_rows(database_path)],
+                ["TAB301"],
+            )
+
+    def test_import_rejects_missing_and_stale_fields(self):
+        cases = []
+        missing = database_product("TAB301", model_number=1)
+        missing["processor"] = ""
+        cases.append((missing, "processor"))
+        stale_price = database_product("TAB302", model_number=2)
+        stale_price["price_checked_at"] = (date.today() - timedelta(days=31)).isoformat()
+        cases.append((stale_price, "price_checked_at"))
+        stale_stock = database_product("TAB303", model_number=3)
+        stale_stock["availability_checked_at"] = (
+            date.today() - timedelta(days=8)
+        ).isoformat()
+        cases.append((stale_stock, "availability_checked_at"))
+
+        for row, expected_field in cases:
+            with self.subTest(field=expected_field), tempfile.TemporaryDirectory() as temporary_dir:
+                database_path = Path(temporary_dir) / "products.db"
+                with self.assertRaisesRegex(ValueError, expected_field):
+                    import_product_rows([row], database_path)
+
+    def test_import_rejects_duplicate_brand_model_and_sku(self):
+        first = database_product("TAB301", model_number=1)
+        duplicate_model = database_product("TAB302", model_number=2)
+        duplicate_model["brand"] = first["brand"].lower()
+        duplicate_model["model"] = first["model"].upper()
+        duplicate_sku = database_product("TAB303", model_number=3)
+        duplicate_sku["price_source_product_id"] = first["price_source_product_id"]
+
+        for rows, expected_field in (
+            ([first, duplicate_model], "model"),
+            ([first, duplicate_sku], "price_source_product_id"),
+        ):
+            with self.subTest(field=expected_field), tempfile.TemporaryDirectory() as temporary_dir:
+                database_path = Path(temporary_dir) / "products.db"
+                with self.assertRaisesRegex(ValueError, expected_field):
+                    import_product_rows(rows, database_path)
+
+
+class DatabaseHistoryTests(unittest.TestCase):
+    def test_unchanged_import_does_not_duplicate_history(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            database_path = Path(temporary_dir) / "products.db"
+            row = database_product("TAB301")
+            yesterday = (date.today() - timedelta(days=1)).isoformat()
+            row["price_checked_at"] = yesterday
+            row["availability_checked_at"] = yesterday
+            import_product_rows([row], database_path)
+            checked_again = dict(row)
+            checked_again["price_checked_at"] = date.today().isoformat()
+            checked_again["availability_checked_at"] = date.today().isoformat()
+            import_product_rows([checked_again], database_path)
+
+            product_count, history_count = validate_database(database_path)
+
+            self.assertEqual(product_count, 1)
+            self.assertEqual(history_count, 1)
+
+    def test_price_or_availability_change_creates_history_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            database_path = Path(temporary_dir) / "products.db"
+            row = database_product("TAB301")
+            import_product_rows([row], database_path)
+            changed = dict(row)
+            changed["estimated_price_vnd"] = "12000000"
+            changed["price_display_vnd"] = "12,000,000"
+            changed["availability_status"] = "out_of_stock"
+
+            import_product_rows([changed], database_path)
+
+            products = load_product_rows(database_path)
+            _, history_count = validate_database(database_path)
+            self.assertEqual(products[0]["estimated_price_vnd"], "12000000")
+            self.assertEqual(products[0]["availability_status"], "out_of_stock")
+            self.assertEqual(history_count, 2)
+
+
+class DatabaseRoundTripTests(unittest.TestCase):
+    def test_export_can_be_imported_without_data_loss(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            first_database = root / "first.db"
+            second_database = root / "second.db"
+            export_path = root / "canonical" / "products.csv"
+            original_rows = [
+                database_product("TAB301", model_number=1),
+                database_product("TAB302", model_number=2),
+            ]
+            import_product_rows(original_rows, first_database)
+            export_database(export_path, first_database)
+
+            imported_count = import_canonical_directory(
+                export_path.parent,
+                second_database,
+            )
+
+            self.assertEqual(imported_count, 2)
+            self.assertEqual(
+                load_product_rows(second_database),
+                load_product_rows(first_database),
+            )
+            with export_path.open(encoding="utf-8-sig", newline="") as file:
+                self.assertEqual(len(list(csv.DictReader(file))), 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

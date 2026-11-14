@@ -43,6 +43,7 @@ OFFICIAL_SPEC_DOMAINS = frozenset(
         "oneplus.com",
         "oppo.com",
         "realme.com",
+        "redmagic.gg",
         "samsung.com",
         "vivo.com",
         "xiaomi.com",

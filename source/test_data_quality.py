@@ -15,7 +15,12 @@ from source.data_schema import (
     validate_product_row,
     validate_product_rows,
 )
-from source.build_index import load_csv_documents
+from source.build_index import (
+    load_database_documents,
+    parse_weight_kg,
+    rows_to_documents,
+)
+from source.database import import_product_rows
 from source.prepare_data import build_rag_document_vi, normalize_product_row, prepare_rows
 
 
@@ -127,6 +132,17 @@ class ProductSchemaTests(unittest.TestCase):
         row = complete_product("smartphone", "PHN102")
         row["spec_source_url"] = "https://support.apple.com/vi-vn/spec"
         row["price_source_url"] = "https://fptshop.com.vn/dien-thoai/test"
+
+        issues = validate_product_row(row, today=date(2026, 11, 12))
+
+        self.assertEqual(issues, [])
+
+    def test_redmagic_official_domain_is_accepted(self):
+        row = complete_product("tablet", "TAB106")
+        row["spec_source_name"] = "REDMAGIC Global"
+        row["spec_source_url"] = (
+            "https://global.redmagic.gg/products/redmagic-astra-2-gaming-tablet"
+        )
 
         issues = validate_product_row(row, today=date(2026, 11, 12))
 
@@ -247,6 +263,7 @@ class PrepareDataTests(unittest.TestCase):
         environment["PYTHONIOENCODING"] = "cp1252"
 
         expected_text = {
+            "source.database": "Quản lý",
             "source.prepare_data": "Chuẩn hóa",
             "source.validate_data": "Kiểm tra",
         }
@@ -264,6 +281,10 @@ class PrepareDataTests(unittest.TestCase):
 
 
 class BuildIndexDataGateTests(unittest.TestCase):
+    def test_weight_parser_normalizes_grams_and_kilograms(self):
+        self.assertAlmostEqual(parse_weight_kg("282 g"), 0.282)
+        self.assertAlmostEqual(parse_weight_kg("1.50 kg"), 1.5)
+
     def test_loader_indexes_only_in_stock_canonical_rows(self):
         current_date = date.today().isoformat()
         stocked = complete_product("tablet", "TAB201")
@@ -275,15 +296,14 @@ class BuildIndexDataGateTests(unittest.TestCase):
         unavailable["price_checked_at"] = current_date
         unavailable["availability_checked_at"] = current_date
         unavailable["availability_status"] = "out_of_stock"
+        unavailable["brand"] = "Other Brand"
+        unavailable["model"] = "Other Model"
+        unavailable["price_source_product_id"] = "TEST-SKU-002"
 
         with tempfile.TemporaryDirectory() as temporary_dir:
-            csv_path = Path(temporary_dir) / "products.csv"
-            with csv_path.open("w", encoding="utf-8-sig", newline="") as file:
-                writer = csv.DictWriter(file, fieldnames=CANONICAL_COLUMNS)
-                writer.writeheader()
-                writer.writerows([stocked, unavailable])
-
-            documents = load_csv_documents(Path(temporary_dir))
+            database_path = Path(temporary_dir) / "products.db"
+            import_product_rows([stocked, unavailable], database_path)
+            documents = load_database_documents(database_path)
 
         self.assertEqual(
             [document.metadata["id"] for document in documents],
@@ -291,7 +311,7 @@ class BuildIndexDataGateTests(unittest.TestCase):
         )
         self.assertEqual(documents[0].metadata["availability_status"], "in_stock")
 
-    def test_loader_blocks_invalid_canonical_batch(self):
+    def test_loader_blocks_invalid_database_rows(self):
         current_date = date.today().isoformat()
         invalid = complete_product("smartphone", "PHN201")
         invalid["spec_verified_at"] = current_date
@@ -299,15 +319,8 @@ class BuildIndexDataGateTests(unittest.TestCase):
         invalid["availability_checked_at"] = current_date
         invalid["spec_source_url"] = "https://untrusted.example/spec"
 
-        with tempfile.TemporaryDirectory() as temporary_dir:
-            csv_path = Path(temporary_dir) / "products.csv"
-            with csv_path.open("w", encoding="utf-8-sig", newline="") as file:
-                writer = csv.DictWriter(file, fieldnames=CANONICAL_COLUMNS)
-                writer.writeheader()
-                writer.writerow(invalid)
-
-            with self.assertRaisesRegex(ValueError, "không được build index"):
-                load_csv_documents(Path(temporary_dir))
+        with self.assertRaisesRegex(ValueError, "không được build index"):
+            rows_to_documents([invalid], "test#products")
 
 
 if __name__ == "__main__":

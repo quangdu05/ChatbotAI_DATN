@@ -141,6 +141,23 @@ class ExtractFilterTests(unittest.TestCase):
             },
         )
 
+    def test_new_honor_brand_matches_canonical_metadata(self):
+        self.assertEqual(
+            extract_filter("điện thoại honor"),
+            {
+                "$and": [
+                    {"category": {"$eq": "smartphone"}},
+                    {"brand": {"$eq": "HONOR"}},
+                ]
+            },
+        )
+
+    def test_new_redmagic_brand_matches_canonical_metadata(self):
+        self.assertEqual(
+            extract_filter("redmagic chơi game"),
+            {"brand": {"$eq": "REDMAGIC"}},
+        )
+
     def test_brand_category_and_range_are_combined(self):
         self.assertEqual(
             extract_filter("laptop Dell từ 18 đến 25 triệu"),

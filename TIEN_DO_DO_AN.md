@@ -1,6 +1,6 @@
 # TIẾN ĐỘ ĐỒ ÁN RAG TƯ VẤN SẢN PHẨM
 
-> Cập nhật gần nhất: 12/11/2026
+> Cập nhật gần nhất: 13/11/2026
 
 ## 1. Mục tiêu
 
@@ -11,6 +11,7 @@ Luồng xử lý hiện tại:
 ```text
 Câu hỏi của người dùng
     -> tách điều kiện loại sản phẩm và giá
+    -> dùng vector index được xây từ SQLite
     -> ChromaDB tìm tối đa 3 sản phẩm phù hợp
     -> Gemini chỉ dùng các sản phẩm đó để viết câu tư vấn
     -> in kết quả trên terminal
@@ -21,8 +22,8 @@ Filter cứng quyết định loại sản phẩm và giới hạn giá. Gemini 
 ## 2. Công nghệ đang dùng
 
 - Python 3.11 trong môi trường `.venv`.
-- Dữ liệu legacy: `data/datasets all.csv`; dữ liệu mới đã kiểm định nằm trong
-  `data/canonical/`.
+- SQLite `data/products.db` là nguồn dữ liệu sản phẩm chính; CSV trong
+  `data/canonical/` dùng để nhập, xuất backup và bàn giao.
 - Vector database: ChromaDB lưu trong `chroma_db/`.
 - Embedding: `intfloat/multilingual-e5-small`.
 - LLM: Gemini, model mặc định `gemini-3.5-flash`.
@@ -33,8 +34,11 @@ Filter cứng quyết định loại sản phẩm và giới hạn giá. Gemini 
 ### Dữ liệu và ChromaDB
 
 - Đã đưa 50 sản phẩm vào collection `product_catalog`: 25 laptop và 25 smartphone.
-- ChromaDB được lưu lâu dài, nên hỏi lại không cần nạp CSV và tạo embedding cho toàn bộ sản phẩm.
-- Chỉ chạy lại `source/build_index.py` khi dữ liệu nguồn thay đổi.
+- SQLite hiện lưu 69 sản phẩm schema 2.2 cùng 69 snapshot giá/tồn kho; import
+  lại dữ liệu không đổi không tạo snapshot trùng.
+- ChromaDB được lưu lâu dài, nên mỗi lần hỏi không cần đọc lại SQLite và tạo
+  embedding cho toàn bộ sản phẩm.
+- `source/build_index.py` chỉ đọc SQLite và chỉ index sản phẩm `in_stock`.
 
 ### Filter
 
@@ -105,14 +109,16 @@ $env:HF_HUB_OFFLINE='1'
 ## 5. File quan trọng
 
 - `source/query.py`: filter, truy xuất ChromaDB, tạo prompt và gọi Gemini.
-- `source/build_index.py`: đọc CSV và xây dựng lại ChromaDB.
+- `source/database.py`: khởi tạo, import, validate và export SQLite.
+- `source/build_index.py`: đọc SQLite và xây dựng lại ChromaDB.
 - `source/test_filters.py`: test tự động, không gọi API thật.
 - `source/evaluate_rag.py`: chạy 30 câu đánh giá local.
 - `BO_DANH_GIA_RAG.md`: bộ 30 câu hỏi và tiêu chí đánh giá.
 - `.env`: API key thật, không được commit hoặc chia sẻ.
 - `.env.example`: mẫu cấu hình, không chứa key thật.
 
-Không dùng `source/app.py` cho luồng hỏi đáp hiện tại vì đây là file thử nghiệm cũ.
+`source/app.py` là entrypoint tương thích chuyển sang `source/query.py`; nó
+không còn đọc CSV hoặc tự ghi ChromaDB.
 
 ## 6. Giới hạn hiện tại
 
@@ -135,7 +141,7 @@ Không dùng `source/app.py` cho luồng hỏi đáp hiện tại vì đây là 
 - Giữ cấu trúc và code hiện tại; chỉnh từng phần nhỏ, dễ giải thích cho người mới học RAG.
 - Không tự gọi Gemini hoặc chạy hàng loạt nếu chưa báo trước số request và được người dùng đồng ý.
 - Không đọc, in hoặc commit giá trị `GEMINI_API_KEY`.
-- Không xây lại ChromaDB nếu dữ liệu CSV chưa thay đổi.
+- Không xây lại ChromaDB nếu dữ liệu SQLite chưa thay đổi.
 - Luôn chạy test local sau khi sửa filter, retrieval, prompt hoặc cache.
 - Bảo đảm filter cứng chạy trước Gemini; LLM không phải nguồn quyết định giá và category.
 
@@ -153,19 +159,56 @@ Không dùng `source/app.py` cho luồng hỏi đáp hiện tại vì đây là 
 - Mục tiêu dữ liệu mới: tổng 100 sản phẩm gồm 35 laptop, 35 smartphone và 30 tablet.
 - Cổng Tuần 2 đã đạt: 60/60 test; 3/3 mẫu thật của laptop, smartphone và tablet
   qua strict validator; pipeline sinh `rag_document` tiếng Việt từ schema.
-- Tuần 3 đang thực hiện: đã thu thập 100 ứng viên giá từ FPT Shop, nhưng ứng
-  viên chưa mặc nhiên được phép index. Hiện có **24/100 sản phẩm canonical**:
-  10 laptop, 6 smartphone và 8 tablet; 24/24 qua strict validator.
+- Tuần 3 đang thực hiện: đã thu thập ứng viên giá từ FPT Shop, nhưng ứng viên
+  chưa mặc nhiên được phép index. Hiện có **69/100 sản phẩm canonical**:
+  25 laptop, 26 smartphone và 18 tablet; 69/69 qua strict validator.
 - Schema 2.2 lưu đúng SKU, trạng thái tồn kho và ngày kiểm tra tồn kho. Tồn kho
-  quá 7 ngày bị chặn. Build index chỉ đọc `data/canonical` và chỉ nhận
+  quá 7 ngày bị chặn. Build index chỉ đọc `data/products.db` và chỉ nhận
   `in_stock`.
-- Audit live ngày 12/11/2026: 19 sản phẩm còn hàng được phép index, 5 laptop
+- Audit live gần nhất ngày 13/11/2026: 64 sản phẩm còn hàng được phép index, 5 laptop
   hết hàng được giữ để truy vết nhưng bị loại khỏi RAG.
 - Batch Xiaomi/Huawei/Lenovo mới thêm 5 sản phẩm còn hàng. Một ứng viên Redmi
   Pad đã bị loại vì cấu hình nhà bán lẻ mâu thuẫn với cấu hình hãng.
 - Batch laptop mới thêm 5 mẫu ASUS, Dell và Lenovo đang còn hàng, giúp tập mới
   có đủ cả ba category để kiểm tra loader.
-- Toàn bộ **78/78 unit test đạt**, strict audit 24/24 đạt. Chưa gọi Gemini và
+- Batch OPPO PHN032–PHN036 (A6c, Reno16 F, Find X9s, Find X9 Ultra, Find X10)
+  đã qua pipeline refresh fail-closed ngày 12/11/2026, 5/5 SKU FPT còn hàng và
+  5/5 đạt schema 2.2. Batch được chấp nhận toàn bộ, không có dòng nào bị loại.
+- Batch laptop LAP036–LAP040 gồm Dell DC15255, Lenovo LOQ, Gigabyte Gaming A16
+  và hai Acer Predator Helios Neo 16; 5/5 SKU FPT còn hàng và đạt schema 2.2.
+- Batch tablet TAB009–TAB013 gồm Lenovo Idea Tab, Redmi Pad 2 9.7, POCO Pad C1
+  và hai iPad Air 11 M4; 5/5 SKU FPT còn hàng và đạt schema 2.2.
+- Batch smartphone PHN037–PHN041 gồm POCO C95 Pro, Redmi 17, Redmi Note 17 Pro
+  5G, Redmi Note 17 và Redmi A7 Pro; 5/5 SKU còn hàng và đạt schema 2.2.
+- Batch laptop LAP041–LAP045 gồm ba Lenovo theo mã PSREF và hai MacBook Air M5;
+  5/5 SKU FPT còn hàng và đạt schema 2.2.
+- Batch smartphone PHN042–PHN046 gồm bốn Xiaomi và HONOR 600; 5/5 SKU FPT còn
+  hàng, đạt schema 2.2 và filter hãng HONOR có test hồi quy.
+- Batch tablet TAB014–TAB018 gồm OPPO Pad Mini, HONOR Pad X8b, REDMAGIC Astra 2,
+  Lenovo Legion Tab Gen 5 và Redmi Pad 2 4G; 5/5 SKU FPT còn hàng, đạt schema
+  2.2; domain hãng và filter REDMAGIC có test hồi quy.
+- Batch laptop LAP046–LAP050 gồm bốn MSI và ASUS Vivobook S16; 5/5 SKU FPT còn
+  hàng, đúng mã cấu hình hãng và đạt schema 2.2.
+- Batch smartphone PHN047–PHN051 gồm HONOR 600s, Galaxy S26+, Xiaomi 15T,
+  Galaxy A57 và OPPO A6t; 5/5 SKU FPT còn hàng ngày 13/11/2026, đạt schema 2.2.
+  Các mẫu Nothing hết hàng và TECNO thiếu trọng lượng hãng công bố không được
+  dùng để thay thế dữ liệu bằng phỏng đoán.
+- SQLite đã import 69/69 sản phẩm trong một transaction và có 69 snapshot;
+  export khớp 69 dòng, loader tạo đúng 64 document `in_stock`.
+- Toàn bộ **89/89 unit test đạt**, strict audit 69/69 đạt. Chưa gọi Gemini và
   chưa rebuild ChromaDB.
-- Việc tiếp theo trong Tuần 3: bổ sung laptop đang còn hàng, tiếp tục xác minh
-  từng batch nhỏ đến đủ 100 canonical rồi mới đóng cổng tuần.
+- Việc tiếp theo trong Tuần 3: còn thiếu 10 laptop, 9 smartphone và 12 tablet
+  để đạt 35/35/30; tiếp tục xác minh từng batch nhỏ rồi mới đóng cổng tuần.
+
+## 10. Điểm bàn giao hiện tại
+
+- Tài liệu bàn giao dành cho AI tiếp theo: `AI_HANDOFF.md`.
+- Prompt có thể sao chép vào cuộc trò chuyện mới: `PROMPT_AI_TIEP_TUC.md`.
+- Batch gần nhất đã hoàn tất là smartphone `PHN047`–`PHN051` trong
+  `data/canonical/batch_phones_verified_04.csv`: 5/5 SKU FPT còn hàng, 5/5 đạt
+  schema 2.2 và đã được tính vào mốc 69/100.
+- Chưa có batch sau `batch_phones_verified_04.csv`; không tự đoán dữ liệu.
+- Không rebuild ChromaDB và không gọi Gemini ở bước này.
+- Vì `data/` bị Git bỏ qua, file staging/canonical chỉ có trong workspace hiện
+  tại; nếu chuyển sang workspace khác phải bàn giao file dữ liệu riêng, không
+  được tự đoán.

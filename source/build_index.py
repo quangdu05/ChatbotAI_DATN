@@ -1,6 +1,6 @@
-"""Build the ChromaDB product index for the RAG chatbot.
+"""Build the ChromaDB product index from canonical SQLite products.
 
-Script này đọc toàn bộ file CSV trong thư mục data, tạo embedding cho từng
+Script này đọc SQLite, tạo embedding cho từng
 sản phẩm bằng model E5, rồi ghi vào ChromaDB với metadata kiểu số để có thể
 lọc theo giá, RAM, cân nặng, pin, camera...
 
@@ -8,7 +8,6 @@ Chạy:
     python source/build_index.py
 """
 
-import csv
 import re
 from pathlib import Path
 
@@ -17,14 +16,14 @@ from chromadb.errors import NotFoundError
 from langchain_core.documents import Document
 from sentence_transformers import SentenceTransformer
 
+from source.database import DATABASE_PATH, load_product_rows
 from source.data_schema import is_product_indexable, validate_product_rows
 
 
 # Lấy thư mục gốc project từ vị trí file build_index.py.
 BASE_DIR = Path(__file__).resolve().parents[1]
 
-# Thư mục chứa dữ liệu CSV và thư mục lưu vector database.
-DATA_DIR = BASE_DIR / "data" / "canonical"
+# SQLite là nguồn chính; ChromaDB chỉ là index vector có thể tái tạo.
 CHROMA_DIR = BASE_DIR / "chroma_db"
 
 # Tên collection và model embedding dùng xuyên suốt project.
@@ -69,9 +68,14 @@ def parse_storage_gb(value: object) -> int:
 
 
 def parse_weight_kg(value: object) -> float:
-    """Chuyển '1.7 kg' thành 1.7."""
+    """Chuyển '1.7 kg' hoặc '282 g' thành kilogram."""
+    text = str(value).casefold()
     number = first_number(value)
-    return float(number) if number is not None else 0.0
+    if number is None:
+        return 0.0
+    if re.search(r"\bg\b", text) and not re.search(r"\bkg\b", text):
+        return float(number) / 1000
+    return float(number)
 
 
 def parse_battery_min_hours(value: object) -> int:
@@ -109,17 +113,10 @@ def parse_charging_w(value: object) -> int:
     return int(round(float(match.group(1).replace(",", "."))))
 
 
-def load_csv_documents(data_dir: Path) -> list[Document]:
-    """Validate canonical CSV và chỉ tạo Document cho sản phẩm còn hàng."""
+def rows_to_documents(rows: list[dict], source: str) -> list[Document]:
+    """Validate canonical rows và chỉ tạo Document cho sản phẩm còn hàng."""
     documents: dict[str, Document] = {}
-    source_rows: list[tuple[Path, int, dict]] = []
-
-    for csv_file in sorted(data_dir.rglob("*.csv")):
-        with csv_file.open(encoding="utf-8-sig", newline="") as file:
-            for line_number, row in enumerate(csv.DictReader(file), start=2):
-                source_rows.append((csv_file, line_number, row))
-
-    report = validate_product_rows([row for _, _, row in source_rows])
+    report = validate_product_rows(rows)
     if not report.passed:
         details = "\n".join(
             f"{issue.product_id} | {issue.field}: {issue.message}"
@@ -127,7 +124,7 @@ def load_csv_documents(data_dir: Path) -> list[Document]:
         )
         raise ValueError(f"Canonical data chưa đạt schema, không được build index:\n{details}")
 
-    for csv_file, line_number, row in source_rows:
+    for row in rows:
         if not is_product_indexable(row):
             print(
                 f"  - Bỏ qua {row['id']} vì availability_status="
@@ -143,7 +140,7 @@ def load_csv_documents(data_dir: Path) -> list[Document]:
 
         # Metadata kiểu số là bắt buộc để ChromaDB lọc được bằng $lte/$gte.
         metadata = {
-            "source": str(csv_file),
+            "source": source,
             "id": product_id,
             "category": (row.get("category") or "").strip(),
             "brand": (row.get("brand") or "").strip(),
@@ -170,6 +167,12 @@ def load_csv_documents(data_dir: Path) -> list[Document]:
         )
 
     return list(documents.values())
+
+
+def load_database_documents(database_path: Path = DATABASE_PATH) -> list[Document]:
+    """Đọc nguồn chính SQLite để chuẩn bị rebuild ChromaDB."""
+    rows = load_product_rows(database_path)
+    return rows_to_documents(rows, f"{database_path}#products")
 
 
 def build_index(
@@ -245,12 +248,12 @@ def verify_index(collection: chromadb.Collection, documents: list[Document]) -> 
 
 
 def main() -> None:
-    print(f"Đọc canonical CSV từ: {DATA_DIR}")
-    documents = load_csv_documents(DATA_DIR)
+    print(f"Đọc sản phẩm SQLite từ: {DATABASE_PATH}")
+    documents = load_database_documents(DATABASE_PATH)
 
     if not documents:
         raise SystemExit(
-            "Không tìm thấy document nào. Kiểm tra data/*.csv và cột rag_document."
+            "Không tìm thấy sản phẩm in_stock. Kiểm tra SQLite và cột rag_document."
         )
 
     print(f"Đã nạp {len(documents)} document sản phẩm.")

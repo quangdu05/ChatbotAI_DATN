@@ -1,6 +1,6 @@
 # Kế hoạch hoàn thành đồ án
 
-> Cập nhật: 12/11/2026
+> Cập nhật: 13/11/2026
 
 Mỗi tuần chỉ được đóng khi toàn bộ cổng kiểm thử của tuần đó đạt. Không dùng
 Gemini để điền dữ liệu và không rebuild ChromaDB giữa chừng.
@@ -22,7 +22,8 @@ Gemini để điền dữ liệu và không rebuild ChromaDB giữa chừng.
 - Mục tiêu: 35 laptop, 35 smartphone, 30 tablet đã xác minh.
 - Mỗi sản phẩm có URL hãng, URL giá, SKU nguồn, ngày xác minh, giá và tồn kho.
 - Chỉ `in_stock` được phục vụ; dữ liệu mâu thuẫn giữa hãng và nhà bán lẻ bị loại.
-- Hiện tại: 24/100 canonical; 19 còn hàng, 5 hết hàng; 78/78 test đạt.
+- Hiện tại: 69/100 canonical đã nhập SQLite; 64 còn hàng, 5 hết hàng; 89/89
+  test đạt.
 - Cổng đóng tuần: 100/100 qua strict, không trùng ID/model, tỷ lệ đầy đủ trường
   bắt buộc 100%, tồn kho không quá 7 ngày, giá không quá 30 ngày.
 

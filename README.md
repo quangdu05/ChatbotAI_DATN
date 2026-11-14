@@ -1,6 +1,6 @@
 # RAG Chatbot tư vấn sản phẩm
 
-Đồ án xây dựng chatbot tư vấn laptop và điện thoại bằng tiếng Việt, sử dụng **Retrieval-Augmented Generation (RAG)**.
+Đồ án xây dựng chatbot tư vấn laptop, điện thoại và tablet bằng tiếng Việt, sử dụng **Retrieval-Augmented Generation (RAG)**.
 
 Chương trình tìm sản phẩm phù hợp trong dữ liệu có sẵn trước, sau đó dùng Gemini để tạo câu tư vấn. Cách làm này giúp hạn chế việc mô hình tự bịa tên, giá hoặc cấu hình sản phẩm.
 
@@ -9,6 +9,7 @@ Chương trình tìm sản phẩm phù hợp trong dữ liệu có sẵn trướ
 ```text
 Câu hỏi người dùng
     -> tách điều kiện loại sản phẩm và giá
+    -> đọc vector index được xây từ SQLite
     -> ChromaDB lọc và tìm tối đa 3 sản phẩm gần nghĩa nhất
     -> Gemini viết câu tư vấn từ các sản phẩm đã tìm được
     -> hiển thị kết quả trên terminal
@@ -31,6 +32,7 @@ Filter cứng luôn chạy trước Gemini. Vì vậy, Gemini không phải thà
   - `dien thoai tren 20 trieu`
 - Tìm kiếm ngữ nghĩa bằng embedding tiếng Việt.
 - Lưu vector trong ChromaDB để không phải index lại sau mỗi lần chạy.
+- Lưu dữ liệu sản phẩm có cấu trúc và lịch sử giá/tồn kho trong SQLite.
 - Dùng Gemini để giải thích ngắn gọn lý do đề xuất.
 - Không gọi Gemini khi không tìm thấy sản phẩm.
 - Cache câu trả lời trong cùng một phiên chạy để giảm số request API.
@@ -40,6 +42,7 @@ Filter cứng luôn chạy trước Gemini. Vì vậy, Gemini không phải thà
 ## Công nghệ sử dụng
 
 - Python 3.11
+- SQLite (thư viện `sqlite3` có sẵn trong Python)
 - ChromaDB
 - Sentence Transformers
 - Embedding model `intfloat/multilingual-e5-small`
@@ -50,10 +53,12 @@ Filter cứng luôn chạy trước Gemini. Vì vậy, Gemini không phải thà
 
 ```text
 DATN/
-├── data/                       # Dữ liệu CSV sản phẩm, không đưa lên Git
-├── chroma_db/                  # Vector database, được tạo từ dữ liệu CSV
+├── data/                       # SQLite, CSV nhập/xuất và backup; không đưa lên Git
+│   └── products.db             # Nguồn dữ liệu sản phẩm chính
+├── chroma_db/                  # Vector index được tái tạo từ SQLite
 ├── source/
-│   ├── build_index.py          # Đọc CSV và xây lại ChromaDB
+│   ├── database.py             # Khởi tạo, import, validate và export SQLite
+│   ├── build_index.py          # Đọc SQLite và xây lại ChromaDB
 │   ├── query.py                # Filter, retrieval và gọi Gemini
 │   ├── test_filters.py         # Test tự động, không gọi API thật
 │   └── evaluate_rag.py         # Chạy 30 câu đánh giá local
@@ -63,7 +68,8 @@ DATN/
 └── README.md
 ```
 
-`source/app.py` là file thử nghiệm cũ, không dùng cho luồng hỏi đáp hiện tại.
+`source/app.py` là entrypoint tương thích và chuyển thẳng sang `source/query.py`;
+nó không còn đọc CSV hoặc tự ghi ChromaDB.
 
 ## Cài đặt trên Windows
 
@@ -101,11 +107,10 @@ GEMINI_MODEL=gemini-3.5-flash
 
 Không chia sẻ hoặc commit file `.env`. File này đã được thêm vào `.gitignore`.
 
-## Chuẩn bị dữ liệu và ChromaDB
+## Chuẩn bị dữ liệu, SQLite và ChromaDB
 
-Đặt dữ liệu đã xác minh vào `data/canonical/`. `source/build_index.py` chạy
-strict validator trước và chỉ index sản phẩm có `availability_status=in_stock`.
-File legacy hoặc staging không được đọc vào ChromaDB.
+Đặt CSV đã xác minh vào `data/canonical/`, sau đó nhập vào SQLite. SQLite là
+nguồn chính; CSV chỉ dùng để nhập, xuất backup và bàn giao.
 
 Kiểm tra canonical data trước khi build:
 
@@ -121,13 +126,33 @@ FPT Shop, làm mới đúng SKU bằng:
   data\staging\ten_batch.csv data\canonical\ten_batch.csv --update-staging
 ```
 
+Tạo SQLite và import toàn bộ canonical hiện tại:
+
+```powershell
+.\.venv\Scripts\python.exe -m source.database init
+.\.venv\Scripts\python.exe -m source.database import-canonical data\canonical
+.\.venv\Scripts\python.exe -m source.database validate
+```
+
+Import chạy trong một transaction: một dòng lỗi sẽ khiến cả batch bị rollback.
+Mỗi thay đổi giá hoặc tồn kho được lưu trong `price_availability_history`;
+import lại dữ liệu không đổi không tạo snapshot trùng.
+
+Xuất CSV backup từ SQLite:
+
+```powershell
+.\.venv\Scripts\python.exe -m source.database export data\exports\products.csv
+```
+
 Tạo ChromaDB lần đầu hoặc xây lại sau khi dữ liệu thay đổi:
 
 ```powershell
 .\.venv\Scripts\python.exe source\build_index.py
 ```
 
-Không cần chạy lệnh này mỗi lần đặt câu hỏi. Nếu dữ liệu CSV không thay đổi, chương trình sẽ dùng lại database trong `chroma_db/`.
+`build_index.py` kiểm định toàn bộ bảng `products` và chỉ index sản phẩm
+`in_stock`. Không cần chạy lệnh này mỗi lần hỏi; chỉ rebuild sau khi SQLite đã
+được cập nhật, validate và kiểm thử thành công.
 
 ## Chạy chương trình
 
@@ -175,8 +200,8 @@ $env:HF_HUB_OFFLINE='1'
 
 Kết quả gần nhất:
 
-- Test tự động: **78/78 đạt** (bao gồm filter, retrieval, Gemini mock, schema,
-  collector, tồn kho và CLI Windows).
+- Test tự động: **89/89 đạt** (bao gồm filter, retrieval, Gemini mock, schema,
+  SQLite, collector, tồn kho và CLI Windows).
 - Đánh giá filter và khả dụng local: **30/30 câu đạt**.
 - Retrieval semantic top 3: **6/6 câu đạt**, Precision@3 **77,8%**.
 - Số request Gemini dùng cho lần đánh giá local: **0**.
@@ -190,9 +215,11 @@ Chi tiết nằm trong [Bộ đánh giá RAG](BO_DANH_GIA_RAG.md).
 - Một con số như `16GB` đứng riêng sẽ không được đoán là RAM hay bộ nhớ.
 - Chưa có giao diện web và lịch sử hội thoại.
 - Chất lượng lời tư vấn Gemini vẫn cần được đánh giá thủ công theo từng đợt nhỏ.
-- Dữ liệu schema 2.2 đang ở **24/100 sản phẩm đã xác minh**: 10 laptop,
-  6 smartphone và 8 tablet. Trong đó 19 sản phẩm còn hàng được phép index;
+- Dữ liệu schema 2.2 đang ở **69/100 sản phẩm đã xác minh**: 25 laptop,
+  26 smartphone và 18 tablet. Trong đó 64 sản phẩm còn hàng được phép index;
   5 laptop hết hàng được giữ để truy vết nhưng không được phục vụ.
+- SQLite hiện có 69 sản phẩm và 69 snapshot giá/tồn kho; strict validator đạt
+  69/69, export khớp 69 dòng và loader tạo đúng 64 document `in_stock`.
 - ChromaDB hiện vẫn dùng bộ legacy 50 sản phẩm. Chưa rebuild cho đến khi dữ liệu
   mới đủ 100 sản phẩm và vượt toàn bộ cổng chất lượng.
 
