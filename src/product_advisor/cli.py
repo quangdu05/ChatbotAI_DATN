@@ -1,0 +1,94 @@
+"""Giao diện lệnh thống nhất của product_advisor."""
+
+from __future__ import annotations
+
+import sys
+
+from product_advisor.console import configure_utf8_stdio
+
+
+HELP = """Hệ thống RAG tư vấn sản phẩm.
+
+Cách dùng:
+  python -m product_advisor chat
+  python -m product_advisor db init|import|validate|export|migrate-sqlite
+  python -m product_advisor data prepare|validate
+  python -m product_advisor index build
+  python -m product_advisor retail collect|refresh
+  python -m product_advisor evaluate
+"""
+
+
+def _take_action(
+    args: list[str], group: str, actions: str
+) -> tuple[str | None, list[str]]:
+    if not args or args[0] in {"-h", "--help"}:
+        print(f"Cách dùng: python -m product_advisor {group} {actions}")
+        return None, []
+    return args[0], args[1:]
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in {"-h", "--help"}:
+        print(HELP)
+        return 0
+
+    command, rest = args[0], args[1:]
+    if command == "chat":
+        if rest and rest[0] in {"-h", "--help"}:
+            print("Cách dùng: python -m product_advisor chat")
+            return 0
+        from product_advisor.chat.service import main as chat_main
+
+        return chat_main(rest)
+    if command == "db":
+        from product_advisor.db.cli import main as db_main
+
+        return db_main(rest)
+    if command == "data":
+        action, action_args = _take_action(rest, command, "prepare|validate")
+        if action is None:
+            return 0
+        if action == "prepare":
+            from product_advisor.catalog.preparation import main as prepare_main
+
+            return prepare_main(action_args)
+        if action == "validate":
+            from product_advisor.catalog.validation import main as validate_main
+
+            return validate_main(action_args)
+    if command == "index":
+        action, action_args = _take_action(rest, command, "build")
+        if action is None:
+            return 0
+        if action == "build":
+            if action_args and action_args[0] in {"-h", "--help"}:
+                print("Cách dùng: python -m product_advisor index build")
+                return 0
+            from product_advisor.rag.index import main as index_main
+
+            return index_main(action_args)
+    if command == "retail":
+        action, action_args = _take_action(rest, command, "collect|refresh")
+        if action is None:
+            return 0
+        if action == "collect":
+            from product_advisor.ingestion.discovery import main as collect_main
+
+            return collect_main(action_args)
+        if action == "refresh":
+            from product_advisor.ingestion.refresh import main as refresh_main
+
+            return refresh_main(action_args)
+    if command == "evaluate":
+        if rest and rest[0] in {"-h", "--help"}:
+            print("Cách dùng: python -m product_advisor evaluate")
+            return 0
+        from product_advisor.rag.evaluation import main as evaluation_main
+
+        return evaluation_main(rest)
+
+    print(f"Lệnh không hợp lệ: {' '.join(args)}\n\n{HELP}", file=sys.stderr)
+    return 2
