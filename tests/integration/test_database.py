@@ -13,9 +13,15 @@ from pathlib import Path
 import psycopg
 
 from product_advisor.db.repository import (
+    append_chat_turn,
+    create_chat_session,
+    delete_chat_session,
     export_database,
+    get_chat_messages,
+    get_chat_session,
     import_canonical_directory,
     import_product_rows,
+    list_chat_sessions,
     load_product_rows,
     validate_database,
 )
@@ -121,7 +127,7 @@ class DatabaseSchemaTests(unittest.TestCase):
                 ).fetchall()
             self.assertEqual(
                 versions,
-                [{"version": 1}, {"version": 2}, {"version": 3}],
+                [{"version": 1}, {"version": 2}, {"version": 3}, {"version": 4}],
             )
 
     def test_normalized_tables_keep_one_specification_row_per_product(self):
@@ -338,6 +344,142 @@ class DatabaseMigrationTests(unittest.TestCase):
             )
             self.assertEqual(sqlite_path.read_bytes(), before)
             self.assertEqual(load_product_rows(database_url)[0]["id"], "TAB301")
+
+
+class ChatSessionRepositoryTests(unittest.TestCase):
+    def test_v4_migration_creates_chat_tables_and_indexes(self):
+        with temporary_postgres_schema() as database_url:
+            initialize_database(database_url)
+            with connect_database(database_url) as connection:
+                tables = {
+                    row["tablename"]
+                    for row in connection.execute(
+                        """
+                        SELECT tablename FROM pg_tables
+                        WHERE schemaname = current_schema()
+                        """
+                    ).fetchall()
+                }
+                indexes = {
+                    row["indexname"]
+                    for row in connection.execute(
+                        """
+                        SELECT indexname FROM pg_indexes
+                        WHERE schemaname = current_schema()
+                        """
+                    ).fetchall()
+                }
+            self.assertIn("chat_sessions", tables)
+            self.assertIn("chat_messages", tables)
+            self.assertIn("ix_chat_sessions_updated_at", indexes)
+            self.assertIn("ix_chat_messages_session_id", indexes)
+
+    def test_chat_session_crud_turn_persistence_and_cascade_delete(self):
+        with temporary_postgres_schema() as database_url:
+            created = create_chat_session(database_url=database_url)
+            self.assertEqual(len(created["session_id"]), 12)
+            self.assertEqual(created["title"], "Cuộc trò chuyện mới")
+            self.assertEqual(created["summary_text"], "")
+            self.assertEqual(created["summarized_message_count"], 0)
+            self.assertIsNone(created["last_filter"])
+            self.assertEqual(created["last_products"], [])
+
+            idempotent = create_chat_session(
+                created["session_id"],
+                title="Tiêu đề khác",
+                database_url=database_url,
+            )
+            self.assertEqual(idempotent["title"], "Cuộc trò chuyện mới")
+            self.assertEqual(idempotent["created_at"], created["created_at"])
+
+            fetched = get_chat_session(created["session_id"], database_url=database_url)
+            self.assertEqual(fetched, created)
+            self.assertIsNone(get_chat_session("missing-id", database_url=database_url))
+
+            sample_products = [
+                {
+                    "document": "Laptop Asus Vivobook 15",
+                    "metadata": {
+                        "id": "LAP001",
+                        "brand": "Asus",
+                        "model": "Vivobook 15",
+                        "price_display_vnd": "15,990,000",
+                    },
+                }
+            ]
+            sample_filter = {"$and": [{"category": "laptop"}, {"price_vnd": {"$lte": 20000000}}]}
+            long_question = (
+                "  Tìm giúp mình laptop sinh viên học tập pin lâu dưới 20 triệu để mang đi học hằng ngày  "
+            )
+            append_chat_turn(
+                created["session_id"],
+                user_content=long_question,
+                assistant_content="Gợi ý Asus Vivobook 15.",
+                mode="retrieve_new",
+                standalone_query="laptop sinh viên dưới 20 triệu",
+                where_filter=sample_filter,
+                products=sample_products,
+                latency_ms=320,
+                database_url=database_url,
+            )
+
+            # Empty products on a subsequent turn should keep last_products intact
+            # and preserve the auto-generated title from turn 1.
+            append_chat_turn(
+                "auto-created-session",
+                user_content="So sánh thêm",
+                assistant_content="Không tìm thấy sản phẩm phù hợp với điều kiện của bạn.",
+                mode="retrieve_new",
+                standalone_query="so sánh thêm",
+                where_filter=None,
+                products=[],
+                latency_ms=45,
+                summary_text="Tóm tắt ngắn",
+                summarized_message_count=2,
+                database_url=database_url,
+            )
+            append_chat_turn(
+                created["session_id"],
+                user_content="Máy đó có nhẹ không?",
+                assistant_content="Máy nhẹ phù hợp mang đi học.",
+                mode="follow_up_products",
+                standalone_query="Máy đó có nhẹ không?",
+                where_filter=None,
+                products=[],
+                latency_ms=110,
+                summary_text="Người dùng hỏi laptop dưới 20 triệu.",
+                summarized_message_count=2,
+                database_url=database_url,
+            )
+
+            updated_session = get_chat_session(created["session_id"], database_url=database_url)
+            assert updated_session is not None
+            self.assertEqual(updated_session["title"], long_question.strip()[:60])
+            self.assertIsNone(updated_session["last_filter"])
+            self.assertEqual(updated_session["last_products"], sample_products)
+            self.assertEqual(updated_session["summary_text"], "Người dùng hỏi laptop dưới 20 triệu.")
+            self.assertEqual(updated_session["summarized_message_count"], 2)
+
+            sessions = list_chat_sessions(limit=10, database_url=database_url)
+            self.assertEqual(len(sessions), 2)
+            self.assertEqual(sessions[0]["session_id"], created["session_id"])
+
+            messages = get_chat_messages(created["session_id"], database_url=database_url)
+            self.assertEqual(len(messages), 4)
+            self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant"])
+            self.assertEqual(messages[0]["content"], long_question)
+            self.assertEqual(messages[1]["mode"], "retrieve_new")
+            self.assertEqual(messages[1]["standalone_query"], "laptop sinh viên dưới 20 triệu")
+            self.assertEqual(messages[1]["where_filter"], sample_filter)
+            self.assertEqual(messages[1]["retrieved_ids"], ["LAP001"])
+            self.assertEqual(messages[1]["products"], sample_products)
+            self.assertEqual(messages[1]["latency_ms"], 320)
+
+            self.assertTrue(delete_chat_session(created["session_id"], database_url=database_url))
+            self.assertFalse(delete_chat_session(created["session_id"], database_url=database_url))
+            self.assertIsNone(get_chat_session(created["session_id"], database_url=database_url))
+            self.assertEqual(get_chat_messages(created["session_id"], database_url=database_url), [])
+            self.assertTrue(delete_chat_session("auto-created-session", database_url=database_url))
 
 
 if __name__ == "__main__":

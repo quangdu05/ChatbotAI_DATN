@@ -1,14 +1,20 @@
-"""Dịch vụ hỏi đáp tương tác trên terminal."""
+"""Dịch vụ hỏi đáp tương tác đa lượt trên terminal."""
 
 from __future__ import annotations
 
 import chromadb
 from sentence_transformers import SentenceTransformer
 
-from product_advisor.config import CHROMA_DIR, COLLECTION_NAME, EMBEDDING_MODEL
-from product_advisor.llm.deepseek import create_deepseek_client, generate_answer
-from product_advisor.rag.filters import extract_filter
-from product_advisor.rag.retrieval import retrieve_products
+from product_advisor.chat.graph import AdvisorChatRunner
+from product_advisor.chat.session_store import ChatSessionStore
+from product_advisor.config import (
+    CHROMA_DIR,
+    COLLECTION_NAME,
+    EMBEDDING_MODEL,
+    deepseek_model,
+)
+from product_advisor.llm.deepseek import create_chat_model
+from product_advisor.rag.retriever import ProductCatalogRetriever
 
 
 def print_products(products: list[dict]) -> None:
@@ -34,75 +40,143 @@ def make_answer_cache_key(question: str, products: list[dict]) -> tuple:
     return question.strip().casefold(), product_versions
 
 
+def _print_sessions(sessions: list[dict], active_session_id: str) -> None:
+    if not sessions:
+        print("Chưa có phiên hội thoại nào.")
+        return
+    print("\nDanh sách phiên hội thoại:")
+    for session in sessions:
+        marker = "*" if session["session_id"] == active_session_id else " "
+        print(
+            f"{marker} {session['session_id']} | {session['title']} "
+            f"(cập nhật: {session['updated_at']})"
+        )
+
+
+def _print_history(session: dict | None, messages: list[dict]) -> None:
+    if session and session.get("summary_text"):
+        print(
+            f"\nTóm tắt ngữ cảnh ({session.get('summarized_message_count', 0)} tin nhắn cũ):"
+        )
+        print(session["summary_text"])
+    if not messages:
+        print("Phiên hiện tại chưa có tin nhắn nào.")
+        return
+    print("\nLịch sử hội thoại:")
+    for message in messages:
+        role_label = "Bạn" if message.get("role") == "user" else "Trợ lý"
+        print(f"[{role_label}] {message.get('content', '')}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Mở ChromaDB và chạy chương trình hỏi đáp tương tác."""
+    """Mở ChromaDB, kết nối session store và chạy hội thoại đa lượt."""
     if argv:
         raise SystemExit("Lệnh chat không nhận thêm tham số.")
+
     chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
     collection = chroma_client.get_collection(name=COLLECTION_NAME)
 
     # Tải model từ cache local; không tải lại dữ liệu CSV.
     embedding_model = SentenceTransformer(EMBEDDING_MODEL)
+    retriever = ProductCatalogRetriever(
+        collection=collection,
+        embedding_model=embedding_model,
+    )
 
     try:
-        deepseek_client = create_deepseek_client()
-        deepseek_config_error = None
+        llm = create_chat_model()
+        llm_error = None
     except ValueError as error:
-        deepseek_client = None
-        deepseek_config_error = str(error)
+        llm = None
+        llm_error = str(error)
 
-    # Cache chỉ tồn tại trong phiên chạy hiện tại, không làm thay đổi ChromaDB.
-    answer_cache = {}
+    session_store = ChatSessionStore()
+    runner = AdvisorChatRunner(
+        retriever=retriever,
+        llm=llm,
+        session_store=session_store,
+        llm_error=llm_error,
+    )
+
+    storage_label = (
+        f"RAM Fallback ({session_store.fallback_reason})"
+        if session_store.using_fallback
+        else "PostgreSQL v4"
+    )
+    print(f"Lưu trữ phiên: {storage_label} | Mô hình: {deepseek_model()}")
+    if llm_error:
+        print(f"Cảnh báo LLM: {llm_error}")
+
+    current_session = runner.new_session()
+    print(f"Phiên hiện tại: {current_session['session_id']}")
+    print("Lệnh hỗ trợ: /new, /sessions, /session <id>, /history, exit")
 
     while True:
-        question = input("\nNhập câu hỏi (gõ exit để thoát): ")
-
-        if question.lower() == "exit":
+        try:
+            raw_input = input(
+                f"\n[{current_session['session_id']}] Nhập câu hỏi: "
+            )
+        except (EOFError, KeyboardInterrupt):
+            print()
             break
 
-        # Lọc cứng category/giá trước, sau đó xếp hạng theo ngữ nghĩa.
-        where = extract_filter(question)
-        if where:
-            print(f"Điều kiện lọc: {where}")
+        text = raw_input.strip()
+        if not text:
+            continue
+        if text.lower() in {"exit", "quit"}:
+            break
 
-        products = retrieve_products(
-            collection=collection,
-            embedding_model=embedding_model,
-            question=question,
-            where=where,
-        )
-
-        if not products:
-            print("Không tìm thấy sản phẩm phù hợp với điều kiện của bạn.")
+        if text == "/new":
+            current_session = runner.new_session()
+            print(f"Đã tạo phiên mới: {current_session['session_id']}")
             continue
 
-        print_products(products)
-
-        if deepseek_client is None:
-            print(f"\nKhông thể gọi DeepSeek: {deepseek_config_error}")
+        if text == "/sessions":
+            _print_sessions(runner.list_sessions(), current_session["session_id"])
             continue
 
-        cache_key = make_answer_cache_key(question, products)
-        if cache_key in answer_cache:
-            print(f"\nTư vấn từ cache (không gọi API):\n{answer_cache[cache_key]}")
+        if text == "/session" or text.startswith("/session "):
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                print("Cú pháp: /session <id>")
+                continue
+            target_id = parts[1].strip()
+            found = runner.get_session(target_id)
+            if found is None:
+                print(f"Không tìm thấy phiên: {target_id}")
+                continue
+            current_session = found
+            print(
+                f"Đã chuyển sang phiên: {current_session['session_id']} "
+                f"({current_session['title']})"
+            )
+            continue
+
+        if text == "/history":
+            session_id = current_session["session_id"]
+            _print_history(runner.get_session(session_id), runner.get_messages(session_id))
             continue
 
         try:
-            answer = generate_answer(
-                client=deepseek_client,
-                question=question,
-                products=products,
-            )
-            answer_cache[cache_key] = answer
-            print(f"\nTư vấn từ DeepSeek:\n{answer}")
+            result = runner.ask(current_session["session_id"], text)
         except Exception as error:
             print(
-                "\nKhông thể tạo câu tư vấn từ DeepSeek "
+                "\nKhông thể xử lý câu hỏi "
                 f"({type(error).__name__}): {error}"
             )
+            continue
+
+        if result.where_filter:
+            print(f"Điều kiện lọc: {result.where_filter}")
+        print(f"Chế độ: {result.mode} | Truy vấn: {result.standalone_query}")
+
+        if result.products:
+            print_products(result.products)
+
+        print(f"\nTư vấn ({result.latency_ms} ms):\n{result.answer}")
+
     return 0
 
 
 if __name__ == "__main__":
     main()
-

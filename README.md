@@ -9,11 +9,11 @@ tư vấn chỉ từ những sản phẩm đã được truy xuất.
 ```text
 CSV/website bán lẻ
     → chuẩn hóa và kiểm định
-    → PostgreSQL
+    → PostgreSQL (catalog + lịch sử hội thoại v4)
     → embedding multilingual-e5-small
     → ChromaDB
-    → hard filter + semantic retrieval + rerank
-    → DeepSeek
+    → LangGraph StateGraph (contextualize → hard filter + semantic retrieval + rerank → DeepSeek ChatOpenAI → rolling summarize)
+    → CLI chat / Streamlit Web UI
 ```
 
 Hard filter xử lý category, hãng, giá, RAM và bộ nhớ trước khi mô hình ngôn ngữ
@@ -32,11 +32,12 @@ Giá đứng một mình được hiểu là mức giá mục tiêu với biên 
 DATN/
 ├── src/product_advisor/
 │   ├── catalog/       # schema, chuẩn hóa và kiểm định dữ liệu
-│   ├── db/            # kết nối, migration, repository và import/export
-│   ├── ingestion/     # thu thập và làm mới dữ liệu FPT Shop
-│   ├── rag/           # filter, retrieval, index và evaluation
-│   ├── llm/           # prompt và DeepSeek client
-│   ├── chat/          # dịch vụ hỏi đáp tương tác
+│   ├── db/            # kết nối, migration v4, repository và import/export
+│   ├── ingestion/     # thu thập và làm mới dữ liệu nhà bán lẻ
+│   ├── rag/           # filter, retrieval, ProductCatalogRetriever, index và evaluation
+│   ├── llm/           # prompt LangChain và client DeepSeek (ChatOpenAI)
+│   ├── chat/          # LangGraph StateGraph, ChatSessionStore và CLI chat
+│   ├── web/           # giao diện web Streamlit
 │   ├── config.py      # đường dẫn và cấu hình dùng chung
 │   └── cli.py         # giao diện lệnh thống nhất
 ├── tests/
@@ -70,7 +71,7 @@ Sao chép `.env.example` thành `.env`, sau đó cấu hình:
 
 ```dotenv
 DEEPSEEK_API_KEY=YOUR_DEEPSEEK_API_KEY
-DEEPSEEK_MODEL=deepseek-flash
+DEEPSEEK_MODEL=deepseek-chat
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 
 POSTGRES_DB=rag_products
@@ -123,10 +124,33 @@ Xây lại vector index sau khi PostgreSQL đã được kiểm định:
 .\.venv\Scripts\python.exe -m product_advisor index build
 ```
 
-Chạy chương trình hỏi đáp:
+Chạy chương trình hỏi đáp nhiều lượt trên terminal:
 
 ```powershell
 .\.venv\Scripts\python.exe -m product_advisor chat
+```
+
+Các lệnh trong phiên `chat`:
+- `/new`: tạo cuộc trò chuyện mới.
+- `/sessions`: liệt kê các phiên đã lưu.
+- `/session <id>`: chuyển sang một phiên cũ và nạp lại lịch sử.
+- `/history`: xem lịch sử và tóm tắt ngữ cảnh (nếu có) của phiên hiện tại.
+- `exit`: thoát chương trình.
+
+Hệ thống sử dụng LangChain (`ProductCatalogRetriever`, `ChatOpenAI`) và LangGraph
+`StateGraph` để xử lý hỏi đáp nhiều lượt: câu hỏi nối tiếp có thể được viết lại
+thành `standalone_query` để truy xuất mới (`retrieve_new`) hoặc hỏi sâu/so sánh
+trực tiếp trên danh sách sản phẩm vừa truy xuất (`follow_up_products`). Khi hội
+thoại vượt quá `6` lượt chưa tóm tắt, nhánh `summarize` thực hiện rolling
+summarization các lượt cũ hơn và giữ nguyên `3` lượt gần nhất cùng toàn bộ
+lịch sử thô trong PostgreSQL schema v4 (`chat_sessions`, `chat_messages`; tự
+động fallback sang RAM nếu PostgreSQL chưa chạy).
+
+Khởi chạy giao diện web Streamlit:
+
+```powershell
+.\.venv\Scripts\python.exe -m product_advisor web
+.\.venv\Scripts\python.exe -m product_advisor web --port 8501 --host 127.0.0.1 --headless
 ```
 
 ## Kiểm thử

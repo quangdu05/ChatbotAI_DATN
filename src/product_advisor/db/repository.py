@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import csv
+import json
+import uuid
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Sequence
 from urllib.parse import urlparse
 
 import psycopg
@@ -510,4 +513,306 @@ def export_database(output_path: Path, database_url: str | None = None) -> int:
     _raise_for_issues(validate_database_rows(rows))
     write_csv_atomic(output_path, rows)
     return len(rows)
+
+
+DEFAULT_CHAT_TITLE = "Cuộc trò chuyện mới"
+
+
+def _chat_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _format_timestamp(value: object) -> str:
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value or "")
+
+
+def _serialize_filter(where_filter: dict | None) -> str:
+    if where_filter is None:
+        return ""
+    return json.dumps(where_filter, ensure_ascii=False)
+
+
+def _deserialize_filter(raw: str | None) -> dict | None:
+    if not raw or not raw.strip():
+        return None
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _serialize_products(products: Sequence[dict] | None) -> str:
+    if not products:
+        return "[]"
+    return json.dumps(list(products), ensure_ascii=False)
+
+
+def _deserialize_products(raw: str | None) -> list[dict]:
+    if not raw or not raw.strip():
+        return []
+    parsed = json.loads(raw)
+    return list(parsed) if isinstance(parsed, list) else []
+
+
+def _deserialize_ids(raw: str | None) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    parsed = json.loads(raw)
+    return [str(item) for item in parsed] if isinstance(parsed, list) else []
+
+
+def _extract_retrieved_ids(products: Sequence[dict] | None) -> list[str]:
+    if not products:
+        return []
+    ids: list[str] = []
+    for product in products:
+        if not isinstance(product, dict):
+            continue
+        metadata = product.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("id"):
+            ids.append(str(metadata["id"]))
+        elif product.get("id"):
+            ids.append(str(product["id"]))
+    return ids
+
+
+def _chat_session_from_row(row: dict) -> dict:
+    return {
+        "session_id": row["session_id"],
+        "title": row["title"],
+        "summary_text": row["summary_text"],
+        "summarized_message_count": int(row["summarized_message_count"]),
+        "last_filter": _deserialize_filter(row["last_filter_json"]),
+        "last_products": _deserialize_products(row["last_products_json"]),
+        "created_at": _format_timestamp(row["created_at"]),
+        "updated_at": _format_timestamp(row["updated_at"]),
+    }
+
+
+def _chat_message_from_row(row: dict) -> dict:
+    return {
+        "message_id": int(row["message_id"]),
+        "session_id": row["session_id"],
+        "role": row["role"],
+        "content": row["content"],
+        "mode": row["mode"],
+        "standalone_query": row["standalone_query"],
+        "where_filter": _deserialize_filter(row["filter_json"]),
+        "retrieved_ids": _deserialize_ids(row["retrieved_ids_json"]),
+        "products": _deserialize_products(row["products_json"]),
+        "latency_ms": int(row["latency_ms"]),
+        "created_at": _format_timestamp(row["created_at"]),
+    }
+
+
+def create_chat_session(
+    session_id: str | None = None,
+    *,
+    title: str = DEFAULT_CHAT_TITLE,
+    database_url: str | None = None,
+) -> dict:
+    """Create a chat session idempotently or return the existing row."""
+    resolved_id = (session_id or "").strip() or uuid.uuid4().hex[:12]
+    resolved_title = (title or "").strip() or DEFAULT_CHAT_TITLE
+    initialize_database(database_url)
+    now = _chat_timestamp()
+    with closing(connect_database(database_url)) as connection:
+        with connection.transaction():
+            connection.execute(
+                """
+                INSERT INTO chat_sessions (
+                    session_id, title, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s)
+                ON CONFLICT (session_id) DO NOTHING
+                """,
+                (resolved_id, resolved_title, now, now),
+            )
+            row = connection.execute(
+                """
+                SELECT
+                    session_id, title, summary_text, summarized_message_count,
+                    last_filter_json, last_products_json, created_at, updated_at
+                FROM chat_sessions
+                WHERE session_id = %s
+                """,
+                (resolved_id,),
+            ).fetchone()
+    assert row is not None
+    return _chat_session_from_row(row)
+
+
+def get_chat_session(
+    session_id: str,
+    database_url: str | None = None,
+) -> dict | None:
+    """Return one chat session by id, or None if missing."""
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        row = connection.execute(
+            """
+            SELECT
+                session_id, title, summary_text, summarized_message_count,
+                last_filter_json, last_products_json, created_at, updated_at
+            FROM chat_sessions
+            WHERE session_id = %s
+            """,
+            (session_id,),
+        ).fetchone()
+    return _chat_session_from_row(row) if row is not None else None
+
+
+def list_chat_sessions(
+    limit: int = 20,
+    database_url: str | None = None,
+) -> list[dict]:
+    """List recent chat sessions ordered by updated_at DESC."""
+    if limit <= 0:
+        return []
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        rows = connection.execute(
+            """
+            SELECT
+                session_id, title, summary_text, summarized_message_count,
+                last_filter_json, last_products_json, created_at, updated_at
+            FROM chat_sessions
+            ORDER BY updated_at DESC, created_at DESC
+            LIMIT %s
+            """,
+            (limit,),
+        ).fetchall()
+    return [_chat_session_from_row(row) for row in rows]
+
+
+def get_chat_messages(
+    session_id: str,
+    database_url: str | None = None,
+) -> list[dict]:
+    """Return all messages for a chat session in chronological order."""
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        rows = connection.execute(
+            """
+            SELECT
+                message_id, session_id, role, content, mode, standalone_query,
+                filter_json, retrieved_ids_json, products_json, latency_ms, created_at
+            FROM chat_messages
+            WHERE session_id = %s
+            ORDER BY message_id ASC
+            """,
+            (session_id,),
+        ).fetchall()
+    return [_chat_message_from_row(row) for row in rows]
+
+
+def append_chat_turn(
+    session_id: str,
+    *,
+    user_content: str,
+    assistant_content: str,
+    mode: str = "",
+    standalone_query: str = "",
+    where_filter: dict | None = None,
+    products: list[dict] | None = None,
+    latency_ms: int = 0,
+    summary_text: str | None = None,
+    summarized_message_count: int | None = None,
+    database_url: str | None = None,
+) -> None:
+    """Persist one user+assistant turn and update session context atomically."""
+    initialize_database(database_url)
+    now = _chat_timestamp()
+    filter_json = _serialize_filter(where_filter)
+    products_json = _serialize_products(products)
+    retrieved_ids_json = json.dumps(_extract_retrieved_ids(products), ensure_ascii=False)
+    safe_latency = max(0, int(latency_ms))
+
+    with closing(connect_database(database_url)) as connection:
+        with connection.transaction():
+            connection.execute(
+                """
+                INSERT INTO chat_sessions (
+                    session_id, title, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s)
+                ON CONFLICT (session_id) DO NOTHING
+                """,
+                (session_id, DEFAULT_CHAT_TITLE, now, now),
+            )
+            session_row = connection.execute(
+                "SELECT title FROM chat_sessions WHERE session_id = %s FOR UPDATE",
+                (session_id,),
+            ).fetchone()
+            assert session_row is not None
+
+            new_title = session_row["title"]
+            if new_title == DEFAULT_CHAT_TITLE:
+                stripped = user_content.strip()
+                if stripped:
+                    new_title = stripped[:60]
+
+            connection.execute(
+                """
+                INSERT INTO chat_messages (
+                    session_id, role, content, created_at
+                ) VALUES (%s, 'user', %s, %s)
+                """,
+                (session_id, user_content, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO chat_messages (
+                    session_id, role, content, mode, standalone_query,
+                    filter_json, retrieved_ids_json, products_json,
+                    latency_ms, created_at
+                ) VALUES (%s, 'assistant', %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    session_id,
+                    assistant_content,
+                    mode,
+                    standalone_query,
+                    filter_json,
+                    retrieved_ids_json,
+                    products_json,
+                    safe_latency,
+                    now,
+                ),
+            )
+
+            update_clauses = [
+                "title = %s",
+                "last_filter_json = %s",
+                "updated_at = %s",
+            ]
+            update_params: list[object] = [new_title, filter_json, now]
+            if products:
+                update_clauses.append("last_products_json = %s")
+                update_params.append(products_json)
+            if summary_text is not None:
+                update_clauses.append("summary_text = %s")
+                update_params.append(summary_text)
+            if summarized_message_count is not None:
+                update_clauses.append("summarized_message_count = %s")
+                update_params.append(int(summarized_message_count))
+            update_params.append(session_id)
+
+            connection.execute(
+                f"UPDATE chat_sessions SET {', '.join(update_clauses)} WHERE session_id = %s",
+                update_params,
+            )
+
+
+def delete_chat_session(
+    session_id: str,
+    database_url: str | None = None,
+) -> bool:
+    """Delete a chat session and its cascaded messages."""
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        with connection.transaction():
+            deleted = connection.execute(
+                "DELETE FROM chat_sessions WHERE session_id = %s RETURNING session_id",
+                (session_id,),
+            ).fetchone()
+    return deleted is not None
 
