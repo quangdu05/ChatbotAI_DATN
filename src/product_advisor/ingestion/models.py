@@ -12,6 +12,7 @@ class RetailVariant:
     url: str
     attributes: tuple[tuple[str, str], ...]
     in_stock: bool
+    sale_price_vnd: int = 0
 
 
 @dataclass(frozen=True)
@@ -24,3 +25,5 @@ class RetailProduct:
     sale_price_vnd: int
     canonical_url: str
     variants: tuple[RetailVariant, ...]
+    retailer_key: str = ""
+    retailer_name: str = ""

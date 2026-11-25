@@ -65,6 +65,30 @@ class ExtractFilterTests(unittest.TestCase):
             {"category": {"$eq": "laptop"}},
         )
 
+    def test_bare_price_is_treated_as_target_budget(self):
+        self.assertEqual(
+            extract_filter("laptop nào 30 triệu"),
+            {
+                "$and": [
+                    {"category": {"$eq": "laptop"}},
+                    {"price_vnd": {"$gte": 27_000_000}},
+                    {"price_vnd": {"$lte": 33_000_000}},
+                ]
+            },
+        )
+
+    def test_unaccented_bare_price_is_treated_as_target_budget(self):
+        self.assertEqual(
+            extract_filter("laptop tam 30 trieu"),
+            {
+                "$and": [
+                    {"category": {"$eq": "laptop"}},
+                    {"price_vnd": {"$gte": 27_000_000}},
+                    {"price_vnd": {"$lte": 33_000_000}},
+                ]
+            },
+        )
+
     def test_tablet_with_price_is_recognized(self):
         self.assertEqual(
             extract_filter("tablet dưới 20 triệu"),
@@ -272,6 +296,12 @@ class ExtractFilterTests(unittest.TestCase):
     def test_battery_and_camera_numbers_are_not_ram_or_storage(self):
         self.assertEqual(
             extract_filter("điện thoại pin 5000mAh camera 50MP"),
+            {"category": {"$eq": "smartphone"}},
+        )
+
+    def test_battery_mah_is_not_treated_as_bare_price(self):
+        self.assertEqual(
+            extract_filter("điện thoại pin 5000mAh"),
             {"category": {"$eq": "smartphone"}},
         )
 

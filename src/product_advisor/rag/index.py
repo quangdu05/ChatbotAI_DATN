@@ -105,6 +105,18 @@ def parse_charging_w(value: object) -> int:
     return int(round(float(match.group(1).replace(",", "."))))
 
 
+def document_with_current_offer(row: dict) -> str:
+    """Keep derived RAG text consistent with the best offer selected by the DB view."""
+    content = (row.get("rag_document") or "").strip()
+    offer_line = (
+        f"Giá tham khảo: {row.get('price_display_vnd', '')} VND "
+        f"tại {row.get('price_source_name', '')}."
+    )
+    if re.search(r"(?im)^Giá tham khảo:.*$", content):
+        return re.sub(r"(?im)^Giá tham khảo:.*$", offer_line, content)
+    return f"{content}\n{offer_line}".strip()
+
+
 def rows_to_documents(rows: list[dict], source: str) -> list[Document]:
     """Validate canonical rows và chỉ tạo Document cho sản phẩm còn hàng."""
     documents: dict[str, Document] = {}
@@ -122,7 +134,7 @@ def rows_to_documents(rows: list[dict], source: str) -> list[Document]:
             # để kết quả không phụ thuộc encoding của terminal Windows.
             continue
 
-        content = (row.get("rag_document") or "").strip()
+        content = document_with_current_offer(row)
         if not content:
             continue
 
@@ -148,6 +160,7 @@ def rows_to_documents(rows: list[dict], source: str) -> list[Document]:
             "charging_w": parse_charging_w(row.get("charging")),
             "availability_status": row["availability_status"],
             "availability_checked_at": row["availability_checked_at"],
+            "price_source_name": row["price_source_name"],
             "price_source_url": row["price_source_url"],
         }
 

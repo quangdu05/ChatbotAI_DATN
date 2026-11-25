@@ -40,6 +40,7 @@ PRICE_RANGE_PATTERN = (
     rf"(?:từ|tu)\s*({PRICE_NUMBER_PATTERN})\s*({PRICE_UNIT_PATTERN})?"
     rf"\s*(?:đến|den)\s*({PRICE_NUMBER_PATTERN})\s*({PRICE_UNIT_PATTERN})"
 )
+TARGET_PRICE_TOLERANCE = 0.10
 RAM_PATTERNS = (
     r"\bram\s*:?\s*(\d+)\s*gb\b",
     r"\b(\d+)\s*gb\s*ram\b",
@@ -139,6 +140,7 @@ def extract_filter(question: str) -> dict | None:
         ("$gt", r"(?:trên|tren|hơn|hon|>(?!=))\s*"),
     ]
 
+    price_constraint_added = bool(price_range_match)
     if not price_range_match:
         for operator, prefix_pattern in price_patterns:
             price_match = re.search(prefix_pattern + PRICE_VALUE_PATTERN, text)
@@ -146,7 +148,23 @@ def extract_filter(question: str) -> dict | None:
                 conditions.append(
                     {"price_vnd": {operator: price_match_to_vnd(price_match)}}
                 )
+                price_constraint_added = True
                 break
+
+    # "Laptop 30 triệu" thường chỉ mức giá mục tiêu. Nếu không có từ chỉ cận
+    # như dưới/trên/từ, giới hạn trong ±10% để tránh trả máy quá xa ngân sách.
+    # (?!\w) ngăn đơn vị rút gọn "m" nhận nhầm 5000mAh là một mức giá.
+    if not price_constraint_added:
+        target_match = re.search(PRICE_VALUE_PATTERN + r"(?!\w)", text)
+        if target_match:
+            target_price = price_match_to_vnd(target_match)
+            tolerance = int(target_price * TARGET_PRICE_TOLERANCE)
+            conditions.extend(
+                [
+                    {"price_vnd": {"$gte": target_price - tolerance}},
+                    {"price_vnd": {"$lte": target_price + tolerance}},
+                ]
+            )
 
     # Chỉ nhận con số có từ khóa rõ ràng để không nhầm pin, camera hoặc màn hình.
     ram_gb = extract_exact_ram_gb(text)

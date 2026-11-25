@@ -14,7 +14,7 @@ Cách dùng:
   python -m product_advisor db init|import|validate|export|migrate-sqlite
   python -m product_advisor data prepare|validate
   python -m product_advisor index build
-  python -m product_advisor retail collect|refresh
+  python -m product_advisor retail collect|refresh|review|run|coverage|promote|normalize
   python -m product_advisor evaluate
 """
 
@@ -71,7 +71,11 @@ def main(argv: list[str] | None = None) -> int:
 
             return index_main(action_args)
     if command == "retail":
-        action, action_args = _take_action(rest, command, "collect|refresh")
+        action, action_args = _take_action(
+            rest,
+            command,
+            "collect|refresh|review|run|coverage|promote|normalize",
+        )
         if action is None:
             return 0
         if action == "collect":
@@ -82,6 +86,26 @@ def main(argv: list[str] | None = None) -> int:
             from product_advisor.ingestion.refresh import main as refresh_main
 
             return refresh_main(action_args)
+        if action == "review":
+            from product_advisor.ingestion.review import main as review_main
+
+            return review_main(action_args)
+        if action == "run":
+            from product_advisor.ingestion.service import main as service_main
+
+            return service_main(action_args)
+        if action == "coverage":
+            from product_advisor.ingestion.coverage import main as coverage_main
+
+            return coverage_main(action_args)
+        if action == "promote":
+            from product_advisor.ingestion.promotion import main as promotion_main
+
+            return promotion_main(action_args)
+        if action == "normalize":
+            from product_advisor.ingestion.normalization import main as normalization_main
+
+            return normalization_main(action_args)
     if command == "evaluate":
         if rest and rest[0] in {"-h", "--help"}:
             print("Cách dùng: python -m product_advisor evaluate")

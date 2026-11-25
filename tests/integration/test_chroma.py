@@ -23,19 +23,30 @@ class ChromaFilterTests(unittest.TestCase):
         )
         return result["metadatas"]
 
-    def test_no_laptops_below_15_million_in_current_index(self):
-        metadata = self.get_metadata("laptop dưới 15 triệu")
+    def test_no_laptops_below_14_million_in_current_index(self):
+        metadata = self.get_metadata("laptop dưới 14 triệu")
         self.assertEqual(metadata, [])
 
     def test_no_laptops_at_most_10_million_in_current_index(self):
         metadata = self.get_metadata("laptop không quá 10 triệu")
         self.assertEqual(metadata, [])
 
+    def test_bare_30_million_budget_excludes_distant_prices(self):
+        metadata = self.get_metadata("laptop nào 30 triệu")
+        self.assertTrue(metadata)
+        self.assertTrue(
+            all(
+                item["category"] == "laptop"
+                and 27_000_000 <= item["price_vnd"] <= 33_000_000
+                for item in metadata
+            )
+        )
+
     def test_phones_above_20_million_are_expected_products(self):
         metadata = self.get_metadata("điện thoại trên 20 triệu")
         self.assertEqual(
             {item["id"] for item in metadata},
-            {"PHN027", "PHN029", "PHN034", "PHN035", "PHN036", "PHN046", "PHN048"},
+            {"PHN027", "PHN029", "PHN034", "PHN035", "PHN036", "PHN046", "PHN048", "PHN071", "PHN072"},
         )
         self.assertTrue(all(item["price_vnd"] > 20_000_000 for item in metadata))
 
@@ -54,7 +65,7 @@ class ChromaFilterTests(unittest.TestCase):
         metadata = self.get_metadata("smartphone trên 30 triệu")
         self.assertEqual(
             {item["id"] for item in metadata},
-            {"PHN027", "PHN029", "PHN035", "PHN036"},
+            {"PHN029", "PHN035", "PHN036"},
         )
         self.assertTrue(all(item["price_vnd"] > 30_000_000 for item in metadata))
 

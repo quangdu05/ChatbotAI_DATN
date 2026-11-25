@@ -15,6 +15,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from product_advisor.ingestion.models import RetailProduct, RetailVariant
+from product_advisor.ingestion.retailers import RetailerAdapter
 
 
 ALLOWED_RETAILER_DOMAINS = frozenset({"fptshop.com.vn"})
@@ -127,6 +128,8 @@ def extract_fpt_product(html: str, page_url: str) -> RetailProduct:
         sale_price_vnd=int(advance.get("finalPrice") or 0),
         canonical_url=canonical_url,
         variants=tuple(variants),
+        retailer_key="fpt",
+        retailer_name="FPT Shop",
     )
 
 
@@ -136,6 +139,20 @@ def fetch_fpt_product(url: str, timeout: int = 10) -> RetailProduct:
     response = HTTP_SESSION.get(url, timeout=timeout)
     response.raise_for_status()
     return extract_fpt_product(response.text, url)
+
+
+ADAPTER = RetailerAdapter(
+    key="fpt",
+    name="FPT Shop",
+    domains=("fptshop.com.vn",),
+    sitemap_urls=(
+        "https://fptshop.com.vn/products/sitemap-may-tinh-xach-tay.xml",
+        "https://fptshop.com.vn/products/sitemap-dien-thoai.xml",
+        "https://fptshop.com.vn/products/sitemap-may-tinh-bang.xml",
+    ),
+    delay_seconds=1.0,
+    fetch_product=fetch_fpt_product,
+)
 
 
 def main() -> int:

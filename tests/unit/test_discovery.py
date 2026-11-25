@@ -20,6 +20,41 @@ def product(name: str, price: int = 10_000_000) -> RetailProduct:
 
 
 class CandidateCollectorTests(unittest.TestCase):
+    def test_emits_live_events_for_each_attempt(self):
+        events = []
+        products = {"url-1": product("Tab A")}
+
+        collect_category_candidates(
+            "tablet",
+            ["url-1"],
+            1,
+            fetcher=products.__getitem__,
+            delay_seconds=0,
+            event_callback=lambda event, payload: events.append(event),
+        )
+
+        self.assertEqual(events, ["fetching", "accepted"])
+
+    def test_attempt_limit_bounds_large_invalid_sitemap(self):
+        calls = []
+
+        def failing_fetcher(url):
+            calls.append(url)
+            raise ValueError("invalid")
+
+        candidates, failures = collect_category_candidates(
+            "tablet",
+            [f"url-{index}" for index in range(1000)],
+            30,
+            fetcher=failing_fetcher,
+            delay_seconds=0,
+            max_attempts=12,
+        )
+
+        self.assertEqual(candidates, [])
+        self.assertEqual(len(failures), 12)
+        self.assertEqual(len(calls), 12)
+
     def test_deduplicates_same_model_and_stops_at_target(self):
         products = {
             "url-1": product("Tab A"),

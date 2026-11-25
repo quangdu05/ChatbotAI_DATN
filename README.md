@@ -17,8 +17,14 @@ CSV/website bán lẻ
 ```
 
 Hard filter xử lý category, hãng, giá, RAM và bộ nhớ trước khi mô hình ngôn ngữ
-tạo câu trả lời. ChromaDB hiện chứa 68 sản phẩm còn hàng. Bộ đánh giá local đạt
-30/30 câu filter, 6/6 câu semantic và Precision@3 bằng 94,1%.
+tạo câu trả lời. PostgreSQL hiện có 103 sản phẩm; ChromaDB chứa 98 sản phẩm còn
+hàng (25/11/2026). Bộ đánh giá với nhãn mở rộng theo catalog đạt 30/30 câu
+filter, 6/6 câu semantic và Precision@3 bằng 94,1%. Với nhãn cũ, sau nhập là
+29/30, 4/6 và 64,7%; xem [đối chiếu trước/sau](docs/evaluation/import-2026-11-25.md).
+
+Giá đứng một mình được hiểu là mức giá mục tiêu với biên ±10%: câu
+`laptop nào 30 triệu` chỉ truy xuất laptop từ 27 đến 33 triệu. Các cách nói
+`dưới`, `không quá`, `trên`, `ít nhất` và `từ ... đến ...` vẫn dùng đúng cận ghi rõ.
 
 ## Cấu trúc dự án
 
@@ -159,3 +165,58 @@ $env:HF_HUB_OFFLINE='1'
 - [Tài liệu bàn giao](docs/project/handoff.md)
 
 `data/`, `chroma_db/` và `.env` là dữ liệu local và không được đưa lên Git.
+
+## Crawl đa nhà bán theo lịch
+
+Schema PostgreSQL v3 lưu nhiều offer cho cùng một sản phẩm. View canonical 33
+cột tự chọn offer còn hàng có giá thấp nhất, vì vậy retrieval và CSV cũ vẫn
+tương thích. Ba nguồn được hỗ trợ là `fpt`, `tgdd` và `cellphones`.
+
+```powershell
+# Khám phá ứng viên; dữ liệu chỉ vào staging
+.\.venv\Scripts\python.exe -m product_advisor retail collect --retailer all
+
+# Xem và gắn trạng thái duyệt, không tự import vào canonical
+.\.venv\Scripts\python.exe -m product_advisor retail review `
+  data\staging\retail\cellphones_candidates.json
+
+# Chạy workflow dùng cho lịch tự động
+.\.venv\Scripts\python.exe -m product_advisor retail run discovery --retailer all
+.\.venv\Scripts\python.exe -m product_advisor retail run refresh `
+  --retailer all --rebuild-index
+
+# Kiểm tra độ phủ theo các phân khúc giá đã chốt
+.\.venv\Scripts\python.exe -m product_advisor retail coverage
+
+# Đối chiếu ứng viên với catalog và tạo shortlist cần duyệt
+.\.venv\Scripts\python.exe -m product_advisor retail promote
+
+# Nguồn hãng đã đối chiếu được lưu riêng; chạy lại promote để áp bằng chứng
+# vào toàn bộ hàng đợi. Trạng thái verified vẫn chỉ là chờ người dùng duyệt.
+# data\staging\retail\promotion_source_evidence.csv
+# data\staging\retail\promotion_review_queue.csv
+# data\staging\retail\promotion_ready_for_approval.csv
+
+# Sau khi người dùng xác nhận toàn bộ danh sách ready là đúng, duyệt theo lô:
+.\.venv\Scripts\python.exe -m product_advisor retail review `
+  data\staging\retail\promotion_ready_for_approval.csv --set approved
+
+# Tạo draft canonical 33 cột và báo cáo các thông số còn thiếu:
+.\.venv\Scripts\python.exe -m product_advisor retail normalize
+
+# Bảng thông số hãng đã duyệt được áp theo retailer/SKU, không sửa trực tiếp draft:
+# data\staging\retail\approved_spec_enrichment.csv
+# Có thể chỉ định bảng khác bằng --spec-enrichment <file.csv>.
+# Lần chạy sau giữ ID từ draft hiện có; không xóa draft khi còn ứng viên chờ.
+# Đủ trường chưa đồng nghĩa đủ nội dung tư vấn; chỉ nhập batch đã biên soạn.
+
+# Mở promotion_review_queue.csv để duyệt toàn bộ ứng viên theo mức ưu tiên;
+# lệnh promote không tự gắn approved.
+
+# Cài lịch 02:00, 08:00 và 20:00 bằng Windows Task Scheduler
+.\scripts\install-crawl-tasks.ps1
+```
+
+Máy phải bật và PostgreSQL phải sẵn sàng. Scheduled Tasks dùng
+`StartWhenAvailable`, không chạy chồng hai instance. Mỗi lần chạy được ghi vào
+`crawl_runs`; lỗi từng URL nằm trong `crawl_errors`.

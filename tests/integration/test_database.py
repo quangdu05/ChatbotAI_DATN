@@ -119,7 +119,10 @@ class DatabaseSchemaTests(unittest.TestCase):
                 versions = connection.execute(
                     "SELECT version FROM schema_migrations ORDER BY version"
                 ).fetchall()
-            self.assertEqual(versions, [{"version": 1}, {"version": 2}])
+            self.assertEqual(
+                versions,
+                [{"version": 1}, {"version": 2}, {"version": 3}],
+            )
 
     def test_normalized_tables_keep_one_specification_row_per_product(self):
         with temporary_postgres_schema() as database_url:
@@ -237,6 +240,31 @@ class DatabaseSchemaTests(unittest.TestCase):
 
 
 class DatabaseHistoryTests(unittest.TestCase):
+    def test_multiple_retailer_offers_keep_lowest_in_stock_price(self):
+        with temporary_postgres_schema() as database_url:
+            fpt = database_product("TAB301")
+            import_product_rows([fpt], database_url)
+            cellphones = dict(fpt)
+            cellphones.update(
+                {
+                    "estimated_price_vnd": "8000000",
+                    "price_display_vnd": "8,000,000",
+                    "price_source_name": "CellphoneS",
+                    "price_source_url": "https://cellphones.com.vn/test.html",
+                    "price_source_product_id": "CPS-001",
+                }
+            )
+            import_product_rows([cellphones], database_url)
+
+            with connect_database(database_url) as connection:
+                offer_count = connection.execute(
+                    "SELECT COUNT(*) AS count FROM product_offers WHERE product_id = 'TAB301'"
+                ).fetchone()["count"]
+            row = load_product_rows(database_url)[0]
+            self.assertEqual(offer_count, 2)
+            self.assertEqual(row["estimated_price_vnd"], "8000000")
+            self.assertEqual(row["price_source_name"], "CellphoneS")
+
     def test_unchanged_import_does_not_duplicate_history(self):
         with temporary_postgres_schema() as database_url:
             row = database_product("TAB301")

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 from contextlib import closing
+from datetime import date
 from pathlib import Path
+from urllib.parse import urlparse
 
 import psycopg
 from psycopg import sql
@@ -31,7 +33,7 @@ def read_canonical_directory(data_dir: Path) -> list[dict]:
 def _database_uniqueness_issues(rows: list[dict]) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     seen_models: dict[tuple[str, str], str] = {}
-    seen_skus: dict[str, str] = {}
+    seen_skus: dict[tuple[str, str], str] = {}
     for row in rows:
         product_id = str(row.get("id") or "<missing-id>").strip()
         brand_model = (
@@ -51,7 +53,9 @@ def _database_uniqueness_issues(rows: list[dict]) -> list[ValidationIssue]:
             seen_models[brand_model] = product_id
 
         sku = str(row.get("price_source_product_id") or "").strip().casefold()
-        previous_sku_id = seen_skus.get(sku)
+        retailer = retailer_key_from_row(row)
+        sku_key = (retailer, sku)
+        previous_sku_id = seen_skus.get(sku_key)
         if sku and previous_sku_id and previous_sku_id != product_id:
             issues.append(
                 ValidationIssue(
@@ -61,7 +65,7 @@ def _database_uniqueness_issues(rows: list[dict]) -> list[ValidationIssue]:
                 )
             )
         elif sku:
-            seen_skus[sku] = product_id
+            seen_skus[sku_key] = product_id
     return issues
 
 
@@ -154,7 +158,7 @@ def _upsert_normalized_product(
     *,
     created_at: str,
     updated_at: str,
-) -> None:
+) -> int:
     connection.execute(
         """
         INSERT INTO products(id, category, brand, model, created_at, updated_at)
@@ -199,27 +203,63 @@ def _upsert_normalized_product(
         CONTENT_COLUMNS,
         row,
     )
-    _upsert_named_columns(
-        connection,
-        "product_offers",
-        "product_id",
-        row["id"],
-        OFFER_COLUMNS,
-        row,
-    )
+    retailer_key = retailer_key_from_row(row)
+    timestamp = updated_at
+    offer = connection.execute(
+        """
+        INSERT INTO product_offers (
+            product_id, retailer_key, retailer_name,
+            estimated_price_vnd, price_display_vnd, price_source_name,
+            price_source_url, price_source_product_id, price_checked_at,
+            availability_status, availability_checked_at, created_at, updated_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (retailer_key, price_source_product_id) DO UPDATE SET
+            product_id = excluded.product_id,
+            retailer_name = excluded.retailer_name,
+            estimated_price_vnd = excluded.estimated_price_vnd,
+            price_display_vnd = excluded.price_display_vnd,
+            price_source_name = excluded.price_source_name,
+            price_source_url = excluded.price_source_url,
+            price_checked_at = excluded.price_checked_at,
+            availability_status = excluded.availability_status,
+            availability_checked_at = excluded.availability_checked_at,
+            updated_at = excluded.updated_at
+        RETURNING offer_id
+        """,
+        (
+            row["id"], retailer_key, row["price_source_name"],
+            int(row["estimated_price_vnd"]), row["price_display_vnd"],
+            row["price_source_name"], row["price_source_url"],
+            row["price_source_product_id"], row["price_checked_at"],
+            row["availability_status"], row["availability_checked_at"],
+            timestamp, timestamp,
+        ),
+    ).fetchone()
+    return int(offer["offer_id"])
+
+
+def retailer_key_from_row(row: dict) -> str:
+    host = (urlparse(str(row.get("price_source_url") or "")).hostname or "").casefold()
+    if host.endswith("fptshop.com.vn"):
+        return "fpt"
+    if host.endswith("thegioididong.com"):
+        return "tgdd"
+    if host.endswith("cellphones.com.vn"):
+        return "cellphones"
+    name = str(row.get("price_source_name") or "retailer").casefold()
+    return "-".join(part for part in name.replace("đ", "d").split() if part)
 
 
 HISTORY_INSERT_SQL = """
     INSERT INTO price_availability_history (
-        product_id, estimated_price_vnd, price_display_vnd,
+        offer_id, product_id, estimated_price_vnd, price_display_vnd,
         price_source_name, price_source_url, price_source_product_id,
         price_checked_at, availability_status,
         availability_checked_at, recorded_at
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (
-        product_id, estimated_price_vnd, price_display_vnd,
-        price_source_name, price_source_url, price_source_product_id,
-        price_checked_at, availability_status, availability_checked_at
+        offer_id, estimated_price_vnd, availability_status,
+        price_checked_at, availability_checked_at
     ) DO NOTHING
 """
 
@@ -239,16 +279,20 @@ def import_product_rows(rows: list[dict], database_url: str | None = None) -> in
         with connection.transaction():
             for row in prepared_rows:
                 timestamp = utc_timestamp()
+                retailer_key = retailer_key_from_row(row)
                 previous_snapshot = connection.execute(
                     """
                     SELECT estimated_price_vnd, availability_status
                     FROM price_availability_history
-                    WHERE product_id = %s
+                    WHERE offer_id = (
+                        SELECT offer_id FROM product_offers
+                        WHERE retailer_key = %s AND price_source_product_id = %s
+                    )
                     ORDER BY history_id DESC LIMIT 1
                     """,
-                    (row["id"],),
+                    (retailer_key, row["price_source_product_id"]),
                 ).fetchone()
-                _upsert_normalized_product(
+                offer_id = _upsert_normalized_product(
                     connection,
                     row,
                     created_at=timestamp,
@@ -268,6 +312,7 @@ def import_product_rows(rows: list[dict], database_url: str | None = None) -> in
                     connection.execute(
                         HISTORY_INSERT_SQL,
                         (
+                            offer_id,
                             row["id"],
                             int(row["estimated_price_vnd"]),
                             row["price_display_vnd"],
@@ -287,6 +332,128 @@ def import_product_rows(rows: list[dict], database_url: str | None = None) -> in
 
 def import_canonical_directory(data_dir: Path, database_url: str | None = None) -> int:
     return import_product_rows(read_canonical_directory(data_dir), database_url)
+
+
+def load_retailer_offers(
+    retailer_key: str | None = None,
+    database_url: str | None = None,
+) -> list[dict]:
+    """Return approved offers that may be refreshed by ingestion workers."""
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        if retailer_key:
+            return connection.execute(
+                "SELECT * FROM product_offers WHERE retailer_key = %s ORDER BY offer_id",
+                (retailer_key,),
+            ).fetchall()
+        return connection.execute(
+            "SELECT * FROM product_offers ORDER BY retailer_key, offer_id"
+        ).fetchall()
+
+
+def update_offer_snapshot(
+    offer_id: int,
+    *,
+    price_vnd: int,
+    availability_status: str,
+    checked_on: date,
+    database_url: str | None = None,
+) -> bool:
+    """Update one approved offer and append history only when facts changed."""
+    if price_vnd <= 0:
+        raise ValueError("Giá offer phải lớn hơn 0.")
+    if availability_status not in {"in_stock", "out_of_stock", "preorder", "discontinued"}:
+        raise ValueError(f"Trạng thái offer không hợp lệ: {availability_status!r}.")
+    with closing(connect_database(database_url)) as connection:
+        with connection.transaction():
+            offer = connection.execute(
+                "SELECT * FROM product_offers WHERE offer_id = %s FOR UPDATE",
+                (offer_id,),
+            ).fetchone()
+            if offer is None:
+                raise ValueError(f"Không tìm thấy offer_id={offer_id}.")
+            changed = (
+                int(offer["estimated_price_vnd"]) != price_vnd
+                or offer["availability_status"] != availability_status
+            )
+            connection.execute(
+                """
+                UPDATE product_offers SET
+                    estimated_price_vnd = %s,
+                    price_display_vnd = %s,
+                    price_checked_at = %s,
+                    availability_status = %s,
+                    availability_checked_at = %s,
+                    updated_at = %s
+                WHERE offer_id = %s
+                """,
+                (
+                    price_vnd, f"{price_vnd:,}", checked_on.isoformat(),
+                    availability_status, checked_on.isoformat(), utc_timestamp(), offer_id,
+                ),
+            )
+            if changed:
+                connection.execute(
+                    HISTORY_INSERT_SQL,
+                    (
+                        offer_id, offer["product_id"], price_vnd, f"{price_vnd:,}",
+                        offer["price_source_name"], offer["price_source_url"],
+                        offer["price_source_product_id"], checked_on.isoformat(),
+                        availability_status, checked_on.isoformat(), utc_timestamp(),
+                    ),
+                )
+            return changed
+
+
+def start_crawl_run(
+    run_type: str,
+    retailer_key: str,
+    database_url: str | None = None,
+) -> int:
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        row = connection.execute(
+            """
+            INSERT INTO crawl_runs(run_type, retailer_key, started_at, status)
+            VALUES (%s, %s, %s, 'running') RETURNING run_id
+            """,
+            (run_type, retailer_key, utc_timestamp()),
+        ).fetchone()
+        connection.commit()
+        return int(row["run_id"])
+
+
+def finish_crawl_run(
+    run_id: int,
+    *,
+    attempted: int,
+    succeeded: int,
+    failures: list[dict],
+    database_url: str | None = None,
+) -> None:
+    status = "succeeded" if not failures else ("partial" if succeeded else "failed")
+    with closing(connect_database(database_url)) as connection:
+        with connection.transaction():
+            connection.execute(
+                """
+                UPDATE crawl_runs SET finished_at = %s, status = %s,
+                    attempted_count = %s, success_count = %s, failure_count = %s
+                WHERE run_id = %s
+                """,
+                (utc_timestamp(), status, attempted, succeeded, len(failures), run_id),
+            )
+            for failure in failures:
+                connection.execute(
+                    """
+                    INSERT INTO crawl_errors(
+                        run_id, source_url, error_type, message, created_at
+                    ) VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        run_id, failure.get("url", ""), failure.get("error_type", "Error"),
+                        str(failure.get("message", ""))[:2000], utc_timestamp(),
+                    ),
+                )
 
 
 def validate_database(database_url: str | None = None) -> tuple[int, int]:

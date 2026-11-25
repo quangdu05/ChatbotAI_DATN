@@ -60,8 +60,9 @@ def migrate_sqlite_database(
                 + ", ".join(extra_ids)
             )
         with connection.transaction():
+            offer_ids: dict[str, int] = {}
             for row in products:
-                _upsert_normalized_product(
+                offer_ids[row["id"]] = _upsert_normalized_product(
                     connection,
                     row,
                     created_at=row["created_at"],
@@ -71,17 +72,16 @@ def migrate_sqlite_database(
                 connection.execute(
                     """
                     INSERT INTO price_availability_history (
-                        history_id, product_id, estimated_price_vnd,
+                        history_id, offer_id, product_id, estimated_price_vnd,
                         price_display_vnd, price_source_name, price_source_url,
                         price_source_product_id, price_checked_at,
                         availability_status, availability_checked_at, recorded_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT DO NOTHING
                     """,
-                    tuple(
+                    (row["history_id"], offer_ids[row["product_id"]]) + tuple(
                         row[column]
                         for column in (
-                            "history_id",
                             "product_id",
                             "estimated_price_vnd",
                             "price_display_vnd",

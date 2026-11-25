@@ -16,6 +16,7 @@ from product_advisor.catalog.preparation import prepare_rows, read_csv_rows, wri
 from product_advisor.console import configure_utf8_stdio
 from product_advisor.ingestion.fpt_shop import fetch_fpt_product
 from product_advisor.ingestion.models import RetailProduct
+from product_advisor.ingestion.retailers import retailer_for_url
 
 
 def sku_from_url(url: str) -> str:
@@ -70,13 +71,15 @@ def refresh_rows(
     rows: list[dict],
     *,
     checked_on: date | None = None,
-    fetcher=fetch_fpt_product,
+    fetcher=None,
 ) -> list[dict]:
     """Refresh an entire batch; one failed source blocks every output write."""
     current_date = checked_on or date.today()
     refreshed_rows = []
     for row in rows:
-        product = fetcher(str(row.get("price_source_url") or ""))
+        url = str(row.get("price_source_url") or "")
+        active_fetcher = fetcher or retailer_for_url(url).fetch_product
+        product = active_fetcher(url)
         refreshed_rows.append(
             refresh_product_row(row, product, checked_on=current_date)
         )

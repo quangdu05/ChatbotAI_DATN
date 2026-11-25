@@ -15,7 +15,7 @@ from product_advisor.catalog.schema import (
     validate_product_row,
     validate_product_rows,
 )
-from product_advisor.rag.index import parse_weight_kg, rows_to_documents
+from product_advisor.rag.index import document_with_current_offer, parse_weight_kg, rows_to_documents
 from product_advisor.catalog.preparation import build_rag_document_vi, normalize_product_row, prepare_rows
 
 
@@ -276,6 +276,15 @@ class PrepareDataTests(unittest.TestCase):
 
 
 class BuildIndexDataTests(unittest.TestCase):
+    def test_rag_document_uses_current_best_offer(self):
+        row = complete_product("tablet", "TAB101")
+        row["rag_document"] = "Tên: Tablet Test\nGiá tham khảo: 10,000,000 VND."
+        row["price_display_vnd"] = "8,000,000"
+        row["price_source_name"] = "CellphoneS"
+        document = document_with_current_offer(row)
+        self.assertIn("8,000,000 VND tại CellphoneS", document)
+        self.assertNotIn("10,000,000 VND", document)
+
     def test_weight_parser_normalizes_grams_and_kilograms(self):
         self.assertAlmostEqual(parse_weight_kg("282 g"), 0.282)
         self.assertAlmostEqual(parse_weight_kg("1.50 kg"), 1.5)
