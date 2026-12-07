@@ -81,6 +81,25 @@ class _FakeCollection:
                     "price_source_url": "https://cellphones.com.vn/samsung-galaxy-a55.html",
                 }
             ]
+        elif query_texts and "tablet" in str(query_texts):
+            docs = [
+                "Máy tính bảng Xiaomi Redmi Pad 2 9.7 WiFi. Phù hợp cho: Đọc tài liệu và học tập. Mô tả: Giá tốt."
+            ]
+            metas = [
+                {
+                    "id": "TAB010",
+                    "category": "tablet",
+                    "brand": "Xiaomi",
+                    "model": "Redmi Pad 2 9.7 WiFi",
+                    "price_vnd": 4_790_000,
+                    "price_display_vnd": "4,790,000",
+                    "price_source_name": "FPT Shop",
+                    "price_source_url": "https://fptshop.com.vn/may-tinh-bang/xiaomi-redmi-pad-2",
+                }
+            ]
+        elif query_texts and "laptop" in str(query_texts) and "'$lt': 5000000" in str(query_texts):
+            docs = []
+            metas = []
         elif query_texts and "gt" in str(query_texts) and "50000000" in str(query_texts):
             docs = []
             metas = []
@@ -331,6 +350,91 @@ class AdvisorChatGraphTests(unittest.TestCase):
         self.assertEqual(stored_session["summarized_message_count"], 8)
         active = unsummarized_lc_messages(stored_session, raw_messages)
         self.assertEqual(len(active), 6)
+
+    def test_empty_turn_clears_last_products_and_followup_asks_for_new_price(self):
+        runner, collection, recorded_prompts = self._make_runner(
+            [
+                # Turn 1: laptop ~20tr
+                "Có 2 mẫu laptop khoảng 20 triệu: ASUS Vivobook 15 và Acer Aspire 5.",
+                # Turn 2 (Turn 4 in user's table): contextualize -> laptop < 5tr (empty, 0 generate call)
+                '{"mode": "retrieve_new", "standalone_query": "laptop dưới 5 triệu"}',
+                # Turn 3 (Turn 5 in user's table): contextualize (even if LLM omits price, guard keeps < 5tr) + empty_followup LLM answer
+                '{"mode": "retrieve_new", "standalone_query": "laptop nhẹ nhất"}',
+                "Hiện không có laptop nào dưới 5 triệu như bạn yêu cầu phía trên nên mình chưa thể chọn mẫu nhẹ nhất. Bạn có muốn tìm ở mức giá khác không?",
+                # Turn 4 (Turn 6A): "Có" -> clarify_budget (0 LLM call)
+                # Turn 5 (Turn 6B): "Đổi sang tablet đi" -> contextualize switches to tablet while keeping < 5tr + generate
+                '{"mode": "retrieve_new", "standalone_query": "máy tính bảng"}',
+                "Với tầm giá dưới 5 triệu cho máy tính bảng, có Xiaomi Redmi Pad 2 9.7 WiFi giá 4,790,000 VND.",
+            ]
+        )
+        session = runner.new_session()
+        sid = session["session_id"]
+
+        # 1) Turn with results
+        t1 = runner.ask(sid, "laptop tầm 20 triệu")
+        self.assertEqual(len(t1.products), 2)
+        self.assertEqual(len(runner.get_session(sid)["last_products"]), 2)
+
+        # 2) Empty search clears last_products in sync with last_filter
+        t2 = runner.ask(sid, "Có laptop dưới 5 triệu không?")
+        self.assertEqual(t2.mode, "retrieve_new")
+        self.assertEqual(t2.products, [])
+        self.assertEqual(
+            t2.answer,
+            "Không tìm thấy sản phẩm phù hợp với điều kiện của bạn.",
+        )
+        stored_after_empty = runner.get_session(sid)
+        assert stored_after_empty is not None
+        self.assertEqual(stored_after_empty["last_products"], [])
+        self.assertEqual(
+            stored_after_empty["last_filter"],
+            {
+                "$and": [
+                    {"category": {"$eq": "laptop"}},
+                    {"price_vnd": {"$lt": 5_000_000}},
+                ]
+            },
+        )
+
+        # 3) Follow-up after empty search does NOT leak Turn 1 laptops; asks about another price
+        t3 = runner.ask(sid, "Máy nào nhẹ nhất?")
+        self.assertEqual(t3.mode, "empty_followup")
+        self.assertEqual(t3.products, [])
+        self.assertEqual(
+            t3.where_filter,
+            {
+                "$and": [
+                    {"category": {"$eq": "laptop"}},
+                    {"price_vnd": {"$lt": 5_000_000}},
+                ]
+            },
+        )
+        self.assertIn("dưới 5 triệu", t3.answer)
+        self.assertNotIn("Vivobook", t3.answer)
+
+        # 4) User affirms ("Có") -> clarify_budget asks what price range (0 LLM call)
+        prompts_before_affirm = len(recorded_prompts)
+        t4 = runner.ask(sid, "Có")
+        self.assertEqual(t4.mode, "clarify_budget")
+        self.assertEqual(t4.products, [])
+        self.assertEqual(t4.answer, "Bạn muốn tìm laptop trong khoảng giá bao nhiêu?")
+        self.assertEqual(len(recorded_prompts), prompts_before_affirm)
+
+        # 5) User switches category without stating a new price -> switches to tablet & keeps < 5tr
+        t5 = runner.ask(sid, "Đổi sang tablet đi")
+        self.assertEqual(t5.mode, "retrieve_new")
+        self.assertEqual(
+            t5.where_filter,
+            {
+                "$and": [
+                    {"category": {"$eq": "tablet"}},
+                    {"price_vnd": {"$lt": 5_000_000}},
+                ]
+            },
+        )
+        self.assertEqual(len(t5.products), 1)
+        self.assertEqual(t5.products[0]["metadata"]["id"], "TAB010")
+        self.assertIn("Redmi Pad 2", t5.answer)
 
 
 if __name__ == "__main__":

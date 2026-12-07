@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import chromadb
+from chromadb.errors import NotFoundError
 from sentence_transformers import SentenceTransformer
 
 from product_advisor.chat.graph import AdvisorChatRunner
@@ -11,9 +12,11 @@ from product_advisor.config import (
     CHROMA_DIR,
     COLLECTION_NAME,
     EMBEDDING_MODEL,
+    KNOWLEDGE_COLLECTION_NAME,
     deepseek_model,
 )
 from product_advisor.llm.deepseek import create_chat_model
+from product_advisor.rag.knowledge import KnowledgeRetriever
 from product_advisor.rag.retriever import ProductCatalogRetriever
 
 
@@ -82,6 +85,17 @@ def main(argv: list[str] | None = None) -> int:
         collection=collection,
         embedding_model=embedding_model,
     )
+    knowledge_retriever: KnowledgeRetriever | None = None
+    try:
+        knowledge_collection = chroma_client.get_collection(
+            name=KNOWLEDGE_COLLECTION_NAME
+        )
+        knowledge_retriever = KnowledgeRetriever(
+            collection=knowledge_collection,
+            embedding_model=embedding_model,
+        )
+    except NotFoundError:
+        knowledge_retriever = None
 
     try:
         llm = create_chat_model()
@@ -96,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
         llm=llm,
         session_store=session_store,
         llm_error=llm_error,
+        knowledge_retriever=knowledge_retriever,
     )
 
     storage_label = (
@@ -168,7 +183,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if result.where_filter:
             print(f"Điều kiện lọc: {result.where_filter}")
-        print(f"Chế độ: {result.mode} | Truy vấn: {result.standalone_query}")
+        qu = result.query_understanding or {}
+        qu_notes = []
+        if qu.get("strategy"):
+            qu_notes.append(f"chiến lược={qu['strategy']}")
+        if qu.get("sort_by"):
+            qu_notes.append(f"sắp xếp={qu['sort_by']}")
+        if qu.get("soft_preferences"):
+            qu_notes.append(f"nhu cầu={','.join(qu['soft_preferences'])}")
+        qu_suffix = f" | QU({'; '.join(qu_notes)})" if qu_notes else ""
+        print(f"Chế độ: {result.mode} | Truy vấn: {result.standalone_query}{qu_suffix}")
 
         if result.products:
             print_products(result.products)

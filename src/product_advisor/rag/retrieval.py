@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import re
 
 from sentence_transformers import SentenceTransformer
 
 from product_advisor.rag.filters import expand_retrieval_query
+from product_advisor.rag.query_understanding import detect_sort_by
 
 
 MAX_RESULTS = 3
@@ -46,8 +48,15 @@ def _recommended_for_text(document: str) -> str:
     return match.group(1).casefold() if match else ""
 
 
-def rerank_products(question: str, products: list[dict], limit: int) -> list[dict]:
-    """Xếp lại một số intent có bằng chứng trực tiếp trong dữ liệu đã index.
+def rerank_products(
+    question: str,
+    products: list[dict],
+    limit: int,
+    *,
+    sort_by: str | None = None,
+    soft_preferences: Sequence[str] | None = None,
+) -> list[dict]:
+    """Xếp lại một số intent có bằng chứng trực tiếp trong dữ liệu hoặc tiêu chí sắp xếp.
 
     Filter ChromaDB đã chạy trước khi vào hàm này. Với intent không được hỗ trợ,
     giữ nguyên thứ tự vector để không giả định thêm về sản phẩm.
@@ -55,9 +64,44 @@ def rerank_products(question: str, products: list[dict], limit: int) -> list[dic
     if limit <= 0 or not products:
         return []
 
-    gaming_intent = _has_gaming_intent(question)
-    battery_intent = _has_battery_intent(question)
-    if not gaming_intent and not battery_intent:
+    effective_sort = sort_by or detect_sort_by(question)
+    if effective_sort:
+        ranked_sort = []
+        for original_rank, product in enumerate(products):
+            metadata = product.get("metadata", {}) or {}
+            price = _positive_number(metadata.get("price_vnd"))
+            weight = _positive_number(metadata.get("weight_kg"))
+            runtime_hours = _positive_number(metadata.get("battery_min_h"))
+            capacity_mah = _positive_number(metadata.get("battery_mah"))
+            charging_w = _positive_number(metadata.get("charging_w"))
+            camera_mp = _positive_number(metadata.get("camera_mp"))
+
+            if effective_sort == "price_asc":
+                key: tuple = (0 if price > 0 else 1, price, original_rank)
+            elif effective_sort == "price_desc":
+                key = (0 if price > 0 else 1, -price, original_rank)
+            elif effective_sort == "weight_asc":
+                key = (0 if weight > 0 else 1, weight, original_rank)
+            elif effective_sort == "battery_desc":
+                key = (-runtime_hours, -capacity_mah, original_rank)
+            elif effective_sort == "charging_desc":
+                key = (0 if charging_w > 0 else 1, -charging_w, original_rank)
+            elif effective_sort == "camera_desc":
+                key = (0 if camera_mp > 0 else 1, -camera_mp, original_rank)
+            else:
+                key = (original_rank,)
+            ranked_sort.append((key, product))
+
+        ranked_sort.sort(key=lambda item: item[0])
+        return [item[1] for item in ranked_sort[:limit]]
+
+    prefs = set(soft_preferences or ())
+    gaming_intent = _has_gaming_intent(question) or ("gaming" in prefs)
+    battery_intent = _has_battery_intent(question) or ("battery" in prefs)
+    lightweight_intent = "lightweight" in prefs
+    fast_charging_intent = "fast_charging" in prefs
+
+    if not (gaming_intent or battery_intent or lightweight_intent or fast_charging_intent):
         return products[:limit]
 
     ranked = []
@@ -67,29 +111,35 @@ def rerank_products(question: str, products: list[dict], limit: int) -> list[dic
         recommended_for = _recommended_for_text(document)
 
         if gaming_intent:
-            # Chỉ nâng tài liệu ghi rõ "chơi game" trong phần đề xuất. Một câu
-            # phủ định ở phần lời khuyên không bao giờ được coi là bằng chứng.
             positive_gaming = "chơi game" in recommended_for or "choi game" in recommended_for
             score = 1 if positive_gaming else 0
             ranked.append((-score, original_rank, product))
             continue
 
-        # "Pin lâu" được xếp theo thời lượng công bố (nếu có), sau đó đến dung
-        # lượng pin. Không dùng giá, RAM hoặc suy đoán khả năng sử dụng.
-        runtime_hours = _positive_number(metadata.get("battery_min_h"))
-        capacity_mah = _positive_number(metadata.get("battery_mah"))
-        student_use = "học tập" in recommended_for or "sinh viên" in recommended_for
-        long_battery = "pin lâu" in recommended_for or "pin rất lớn" in recommended_for
-        ranked.append(
-            (
-                -int(student_use and long_battery),
-                -runtime_hours,
-                -int(long_battery),
-                -capacity_mah,
-                original_rank,
-                product,
+        if battery_intent:
+            runtime_hours = _positive_number(metadata.get("battery_min_h"))
+            capacity_mah = _positive_number(metadata.get("battery_mah"))
+            student_use = "học tập" in recommended_for or "sinh viên" in recommended_for
+            long_battery = "pin lâu" in recommended_for or "pin rất lớn" in recommended_for
+            ranked.append(
+                (
+                    -int(student_use and long_battery),
+                    -runtime_hours,
+                    -int(long_battery),
+                    -capacity_mah,
+                    original_rank,
+                    product,
+                )
             )
-        )
+            continue
+
+        if lightweight_intent:
+            weight = _positive_number(metadata.get("weight_kg"))
+            ranked.append((0 if weight > 0 else 1, weight, original_rank, product))
+            continue
+
+        charging_w = _positive_number(metadata.get("charging_w"))
+        ranked.append((0 if charging_w > 0 else 1, -charging_w, original_rank, product))
 
     ranked.sort(key=lambda item: item[:-1])
     return [item[-1] for item in ranked[:limit]]
@@ -101,9 +151,17 @@ def retrieve_products(
     question: str,
     where: dict | None = None,
     max_results: int = MAX_RESULTS,
+    *,
+    expanded_query: str | None = None,
+    sort_by: str | None = None,
+    soft_preferences: Sequence[str] | None = None,
 ) -> list[dict]:
     """Lấy các sản phẩm đúng filter rồi xếp hạng theo độ gần ngữ nghĩa."""
-    retrieval_question = expand_retrieval_query(question)
+    retrieval_question = (
+        expanded_query.strip()
+        if expanded_query and expanded_query.strip()
+        else expand_retrieval_query(question)
+    )
     query_vector = embedding_model.encode(
         [f"query: {retrieval_question}"],
         normalize_embeddings=True,
@@ -126,5 +184,11 @@ def retrieve_products(
         {"document": document, "metadata": metadata or {}}
         for document, metadata in zip(documents, metadatas)
     ]
-    return rerank_products(question, products, max_results)
+    return rerank_products(
+        question,
+        products,
+        max_results,
+        sort_by=sort_by,
+        soft_preferences=soft_preferences,
+    )
 

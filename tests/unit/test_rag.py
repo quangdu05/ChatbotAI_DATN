@@ -559,6 +559,128 @@ class DeepSeekRagTests(unittest.TestCase):
 
         self.assertEqual(first_key, second_key)
 
+
+class EnvSamplingConfigTests(unittest.TestCase):
+    """Kiểm tra đọc biến .env cho temperature, top_p, top_k, max_tokens và RAG top-k."""
+
+    def test_config_helpers_parse_and_clamp_env_values(self):
+        from product_advisor.config import (
+            knowledge_max_distance,
+            knowledge_top_k,
+            llm_max_tokens,
+            llm_temperature,
+            llm_top_k,
+            llm_top_p,
+            rag_top_k,
+        )
+
+        with patch.dict(
+            "os.environ",
+            {
+                "LLM_TEMPERATURE": "0.35",
+                "LLM_TOP_P": "0.88",
+                "LLM_TOP_K": "40",
+                "LLM_MAX_TOKENS": "1024",
+                "RAG_TOP_K": "5",
+                "KNOWLEDGE_TOP_K": "6",
+                "KNOWLEDGE_MAX_DISTANCE": "0.4",
+            },
+            clear=False,
+        ):
+            self.assertAlmostEqual(llm_temperature(), 0.35)
+            self.assertAlmostEqual(llm_top_p(), 0.88)
+            self.assertEqual(llm_top_k(), 40)
+            self.assertEqual(llm_max_tokens(), 1024)
+            self.assertEqual(rag_top_k(), 5)
+            self.assertEqual(knowledge_top_k(), 6)
+            self.assertAlmostEqual(knowledge_max_distance(), 0.4)
+
+    def test_create_chat_model_passes_env_sampling_parameters(self):
+        from product_advisor.llm.deepseek import create_chat_model
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "DEEPSEEK_API_KEY": "test-key",
+                    "DEEPSEEK_BASE_URL": "https://integrate.api.nvidia.com/v1",
+                    "DEEPSEEK_MODEL": "test-model",
+                    "LLM_TEMPERATURE": "0.15",
+                    "LLM_TOP_P": "0.85",
+                    "LLM_TOP_K": "32",
+                    "LLM_MAX_TOKENS": "900",
+                    "LLM_DISABLE_THINKING": "false",
+                },
+                clear=False,
+            ),
+            patch("product_advisor.llm.deepseek.ChatOpenAI") as mock_chat,
+        ):
+            create_chat_model()
+            kwargs = mock_chat.call_args.kwargs
+            self.assertAlmostEqual(kwargs["temperature"], 0.15)
+            self.assertAlmostEqual(kwargs["top_p"], 0.85)
+            self.assertEqual(kwargs["max_tokens"], 900)
+            self.assertEqual(kwargs["extra_body"], {"top_k": 32})
+
+    def test_create_chat_model_selects_disable_thinking_payload_by_provider(self):
+        from product_advisor.llm.deepseek import create_chat_model
+
+        cases = [
+            (
+                "https://api.deepseek.com",
+                {"thinking": {"type": "disabled"}},
+            ),
+            (
+                "https://integrate.api.nvidia.com/v1",
+                {"chat_template_kwargs": {"enable_thinking": False}},
+            ),
+            (
+                "https://openrouter.ai/api/v1",
+                {"reasoning": {"enabled": False}},
+            ),
+            (
+                "https://custom-endpoint.example.com/v1",
+                None,
+            ),
+        ]
+        for base_url, expected_extra in cases:
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "DEEPSEEK_API_KEY": "test-key",
+                        "DEEPSEEK_BASE_URL": base_url,
+                        "LLM_DISABLE_THINKING": "true",
+                        "LLM_TOP_K": "",
+                    },
+                    clear=False,
+                ),
+                patch("product_advisor.llm.deepseek.ChatOpenAI") as mock_chat,
+            ):
+                create_chat_model()
+                kwargs = mock_chat.call_args.kwargs
+                self.assertEqual(kwargs.get("extra_body"), expected_extra, msg=base_url)
+
+    def test_create_chat_model_omits_disable_thinking_when_false(self):
+        from product_advisor.llm.deepseek import create_chat_model
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "DEEPSEEK_API_KEY": "test-key",
+                    "DEEPSEEK_BASE_URL": "https://integrate.api.nvidia.com/v1",
+                    "LLM_DISABLE_THINKING": "false",
+                    "LLM_TOP_K": "",
+                },
+                clear=False,
+            ),
+            patch("product_advisor.llm.deepseek.ChatOpenAI") as mock_chat,
+        ):
+            create_chat_model()
+            kwargs = mock_chat.call_args.kwargs
+            self.assertNotIn("extra_body", kwargs)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

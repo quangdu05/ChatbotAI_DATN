@@ -149,8 +149,7 @@ class InMemorySessionStore:
         if session["title"] == "Cuộc trò chuyện mới" and user_content.strip():
             session["title"] = user_content.strip()[:60]
         session["last_filter"] = copy.deepcopy(where_copy)
-        if products_copy:
-            session["last_products"] = copy.deepcopy(products_copy)
+        session["last_products"] = copy.deepcopy(products_copy)
         if summary_text is not None:
             session["summary_text"] = summary_text
         if summarized_message_count is not None:

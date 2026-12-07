@@ -65,7 +65,7 @@ class ChromaFilterTests(unittest.TestCase):
         metadata = self.get_metadata("smartphone trên 30 triệu")
         self.assertEqual(
             {item["id"] for item in metadata},
-            {"PHN029", "PHN035", "PHN036"},
+            {"PHN029", "PHN035"},
         )
         self.assertTrue(all(item["price_vnd"] > 30_000_000 for item in metadata))
 

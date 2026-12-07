@@ -127,7 +127,13 @@ class DatabaseSchemaTests(unittest.TestCase):
                 ).fetchall()
             self.assertEqual(
                 versions,
-                [{"version": 1}, {"version": 2}, {"version": 3}, {"version": 4}],
+                [
+                    {"version": 1},
+                    {"version": 2},
+                    {"version": 3},
+                    {"version": 4},
+                    {"version": 5},
+                ],
             )
 
     def test_normalized_tables_keep_one_specification_row_per_product(self):
@@ -423,8 +429,8 @@ class ChatSessionRepositoryTests(unittest.TestCase):
                 database_url=database_url,
             )
 
-            # Empty products on a subsequent turn should keep last_products intact
-            # and preserve the auto-generated title from turn 1.
+            # Follow-up turn passes last_products, keeping them intact;
+            # an empty retrieve_new turn clears last_products in sync with last_filter.
             append_chat_turn(
                 "auto-created-session",
                 user_content="So sánh thêm",
@@ -445,7 +451,7 @@ class ChatSessionRepositoryTests(unittest.TestCase):
                 mode="follow_up_products",
                 standalone_query="Máy đó có nhẹ không?",
                 where_filter=None,
-                products=[],
+                products=sample_products,
                 latency_ms=110,
                 summary_text="Người dùng hỏi laptop dưới 20 triệu.",
                 summarized_message_count=2,
@@ -460,13 +466,33 @@ class ChatSessionRepositoryTests(unittest.TestCase):
             self.assertEqual(updated_session["summary_text"], "Người dùng hỏi laptop dưới 20 triệu.")
             self.assertEqual(updated_session["summarized_message_count"], 2)
 
+            empty_filter = {"$and": [{"category": {"$eq": "laptop"}}, {"price_vnd": {"$lt": 5000000}}]}
+            append_chat_turn(
+                created["session_id"],
+                user_content="Có laptop dưới 5 triệu không?",
+                assistant_content="Không tìm thấy sản phẩm phù hợp với điều kiện của bạn.",
+                mode="retrieve_new",
+                standalone_query="laptop dưới 5 triệu",
+                where_filter=empty_filter,
+                products=[],
+                latency_ms=20,
+                database_url=database_url,
+            )
+            cleared_session = get_chat_session(created["session_id"], database_url=database_url)
+            assert cleared_session is not None
+            self.assertEqual(cleared_session["last_filter"], empty_filter)
+            self.assertEqual(cleared_session["last_products"], [])
+
             sessions = list_chat_sessions(limit=10, database_url=database_url)
             self.assertEqual(len(sessions), 2)
             self.assertEqual(sessions[0]["session_id"], created["session_id"])
 
             messages = get_chat_messages(created["session_id"], database_url=database_url)
-            self.assertEqual(len(messages), 4)
-            self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant"])
+            self.assertEqual(len(messages), 6)
+            self.assertEqual(
+                [m["role"] for m in messages],
+                ["user", "assistant", "user", "assistant", "user", "assistant"],
+            )
             self.assertEqual(messages[0]["content"], long_question)
             self.assertEqual(messages[1]["mode"], "retrieve_new")
             self.assertEqual(messages[1]["standalone_query"], "laptop sinh viên dưới 20 triệu")
@@ -480,6 +506,208 @@ class ChatSessionRepositoryTests(unittest.TestCase):
             self.assertIsNone(get_chat_session(created["session_id"], database_url=database_url))
             self.assertEqual(get_chat_messages(created["session_id"], database_url=database_url), [])
             self.assertTrue(delete_chat_session("auto-created-session", database_url=database_url))
+
+
+class AdminAndKnowledgeRepositoryTests(unittest.TestCase):
+    def test_v5_migration_creates_admin_tables_and_indexes(self):
+        with temporary_postgres_schema() as database_url:
+            initialize_database(database_url)
+            with connect_database(database_url) as connection:
+                tables = {
+                    row["tablename"]
+                    for row in connection.execute(
+                        "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+                    ).fetchall()
+                }
+                indexes = {
+                    row["indexname"]
+                    for row in connection.execute(
+                        "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()"
+                    ).fetchall()
+                }
+            for table in (
+                "admin_users",
+                "admin_sessions",
+                "audit_logs",
+                "knowledge_articles",
+                "sync_settings",
+            ):
+                self.assertIn(table, tables)
+            for idx in (
+                "ix_admin_sessions_user_id",
+                "ix_audit_logs_created_at",
+                "ix_knowledge_articles_status_updated",
+            ):
+                self.assertIn(idx, indexes)
+
+    def test_bootstrap_admin_rbac_sessions_and_last_admin_guard(self):
+        from product_advisor.db.admin_repository import (
+            authenticate_admin_user,
+            change_user_password,
+            create_admin_session,
+            create_admin_user,
+            delete_admin_session,
+            ensure_bootstrap_admin,
+            get_admin_session_user,
+            list_admin_users,
+            update_admin_user,
+        )
+
+        with temporary_postgres_schema() as database_url:
+            admin = ensure_bootstrap_admin(database_url)
+            self.assertEqual(admin["role"], "admin")
+            self.assertEqual(ensure_bootstrap_admin(database_url)["user_id"], admin["user_id"])
+
+            with self.assertRaisesRegex(ValueError, "cuối cùng"):
+                update_admin_user(admin["user_id"], role="editor", database_url=database_url)
+            with self.assertRaisesRegex(ValueError, "cuối cùng"):
+                update_admin_user(admin["user_id"], is_active=False, database_url=database_url)
+
+            editor = create_admin_user(
+                username="editor01",
+                password="secret123",
+                full_name="Biên tập viên",
+                role="editor",
+                database_url=database_url,
+            )
+            self.assertEqual(editor["role"], "editor")
+            self.assertEqual(len(list_admin_users(database_url)), 2)
+
+            authed = authenticate_admin_user("editor01", "secret123", database_url=database_url)
+            self.assertIsNotNone(authed)
+            assert authed is not None
+            sess = create_admin_session(authed["user_id"], database_url=database_url)
+            self.assertEqual(
+                get_admin_session_user(sess["session_token"], database_url=database_url)["username"],
+                "editor01",
+            )
+            delete_admin_session(sess["session_token"], database_url=database_url)
+            self.assertIsNone(get_admin_session_user(sess["session_token"], database_url=database_url))
+
+            self.assertTrue(
+                change_user_password(
+                    editor["user_id"],
+                    current_password="secret123",
+                    new_password="newpass456",
+                    database_url=database_url,
+                )
+            )
+            self.assertIsNone(authenticate_admin_user("editor01", "secret123", database_url=database_url))
+            self.assertIsNotNone(authenticate_admin_user("editor01", "newpass456", database_url=database_url))
+
+    def test_knowledge_articles_crud_seed_audit_and_sync_settings(self):
+        from product_advisor.db.admin_repository import (
+            create_knowledge_article,
+            delete_knowledge_article,
+            get_knowledge_article,
+            get_sync_settings,
+            list_audit_logs,
+            list_knowledge_articles,
+            record_audit_log,
+            seed_default_knowledge_articles,
+            update_knowledge_article,
+            update_sync_settings,
+        )
+
+        with temporary_postgres_schema() as database_url:
+            seeded = seed_default_knowledge_articles(database_url)
+            self.assertEqual(seeded, 5)
+            self.assertEqual(seed_default_knowledge_articles(database_url), 0)
+
+            created = create_knowledge_article(
+                title="Cẩm nang chọn laptop đồ họa",
+                topic="laptop",
+                tags=["đồ họa", "màn hình"],
+                content="Cần màn hình 100% sRGB và RAM từ 16GB.",
+                status="draft",
+                actor_username="editor01",
+                database_url=database_url,
+            )
+            self.assertEqual(created["status"], "draft")
+            updated = update_knowledge_article(
+                created["article_id"],
+                status="published",
+                actor_username="admin",
+                database_url=database_url,
+            )
+            assert updated is not None
+            self.assertEqual(updated["status"], "published")
+            self.assertEqual(len(list_knowledge_articles(status="published", database_url=database_url)), 6)
+            self.assertTrue(delete_knowledge_article(created["article_id"], database_url=database_url))
+            self.assertIsNone(get_knowledge_article(created["article_id"], database_url=database_url))
+
+            settings = get_sync_settings(database_url)
+            self.assertFalse(settings["enabled"])
+            updated_settings = update_sync_settings(
+                enabled=True,
+                interval_hours=6,
+                retailers=["fpt"],
+                actor_username="admin",
+                database_url=database_url,
+            )
+            self.assertTrue(updated_settings["enabled"])
+            self.assertEqual(updated_settings["interval_hours"], 6)
+            self.assertTrue(updated_settings["next_run_at"])
+
+            record_audit_log(
+                user_id=None,
+                username="admin",
+                action="update_sync_settings",
+                entity_type="sync",
+                entity_id="default",
+                summary="Bật lịch 6 giờ",
+                database_url=database_url,
+            )
+            logs = list_audit_logs(entity_type="sync", database_url=database_url)
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0]["summary"], "Bật lịch 6 giờ")
+
+    def test_product_admin_helpers_status_history_next_id_stats_and_delete(self):
+        from product_advisor.db.repository import (
+            delete_product,
+            finish_crawl_run,
+            get_catalog_stats,
+            get_product_by_id,
+            get_product_price_history,
+            list_crawl_errors,
+            list_crawl_runs,
+            next_product_id,
+            start_crawl_run,
+            update_product_status,
+        )
+
+        with temporary_postgres_schema() as database_url:
+            import_product_rows([database_product("TAB301")], database_url)
+            self.assertEqual(next_product_id("tablet", database_url=database_url), "TAB302")
+            self.assertEqual(next_product_id("laptop", database_url=database_url), "LAP001")
+
+            updated = update_product_status(
+                "TAB301",
+                "out_of_stock",
+                database_url=database_url,
+            )
+            assert updated is not None
+            self.assertEqual(updated["availability_status"], "out_of_stock")
+            history = get_product_price_history("TAB301", database_url=database_url)
+            self.assertEqual(len(history), 2)
+
+            stats = get_catalog_stats(database_url)
+            self.assertEqual(stats["total_products"], 1)
+            self.assertEqual(stats["in_stock_products"], 0)
+
+            run_id = start_crawl_run("refresh", "fpt", database_url=database_url)
+            finish_crawl_run(
+                run_id,
+                attempted=2,
+                succeeded=1,
+                failures=[{"url": "https://fptshop.com.vn/x", "error_type": "Timeout", "message": "boom"}],
+                database_url=database_url,
+            )
+            self.assertEqual(len(list_crawl_runs(database_url=database_url)), 1)
+            self.assertEqual(len(list_crawl_errors(run_id, database_url=database_url)), 1)
+
+            self.assertTrue(delete_product("TAB301", database_url=database_url))
+            self.assertIsNone(get_product_by_id("TAB301", database_url=database_url))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Product Advisor — Quản trị Nội dung Tri thức</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- LOGIN VIEW -->
+  <section id="login-view" class="login-wrapper">
+    <div class="login-card">
+      <div class="brand-badge">Product Advisor RAG</div>
+      <h1>Quản trị Nội dung Tri thức</h1>
+      <p class="muted">
+        Quản lý Catalog sản phẩm (33 cột), Cẩm nang tư vấn chung, phân quyền RBAC và đồng bộ tự động ChromaDB.
+      </p>
+      <form id="login-form" class="stack-form">
+        <label>
+          Tên đăng nhập
+          <input type="text" id="login-username" autocomplete="username" placeholder="admin" required />
+        </label>
+        <label>
+          Mật khẩu
+          <input type="password" id="login-password" autocomplete="current-password" placeholder="••••••" required />
+        </label>
+        <div id="login-error" class="alert-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Đăng nhập</button>
+      </form>
+      <div class="login-links">
+        <a href="/docs" target="_blank" rel="noopener">Swagger API (/docs)</a>
+        <span>·</span>
+        <a href="http://127.0.0.1:8501" target="_blank" rel="noopener">Trang Chat Tư vấn (:8501)</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- APP SHELL -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="logo-title">Product Advisor</div>
+        <div class="logo-sub">Knowledge Admin</div>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav">
+        <button class="nav-item active" data-tab="dashboard">Tổng quan &amp; Đồng bộ</button>
+        <button class="nav-item" data-tab="products">Catalog Sản phẩm</button>
+        <button class="nav-item" data-tab="articles">Tài liệu Tư vấn</button>
+        <button class="nav-item" data-tab="csv-staging">CSV &amp; Duyệt Staging</button>
+        <button class="nav-item" data-tab="users-audit">Tài khoản &amp; Nhật ký</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-box">
+          <div>
+            <div id="current-user-name" class="user-name">-</div>
+            <span id="current-user-role" class="role-badge">-</span>
+          </div>
+        </div>
+        <div class="footer-actions">
+          <button id="btn-change-password" class="btn btn-secondary btn-sm">Đổi mật khẩu</button>
+          <button id="btn-logout" class="btn btn-secondary btn-sm">Đăng xuất</button>
+        </div>
+        <div class="ext-links">
+          <a href="/docs" target="_blank" rel="noopener">Swagger /docs</a>
+          <a href="http://127.0.0.1:8501" target="_blank" rel="noopener">Mở Chat (:8501)</a>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- TAB 1: DASHBOARD & SYNC -->
+      <section id="tab-dashboard" class="tab-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Tổng quan Tri thức &amp; Đồng bộ Tự động</h2>
+            <p class="muted">Theo dõi PostgreSQL (nguồn gốc), ChromaDB (vector index) và lịch cập nhật giá nhà bán lẻ.</p>
+          </div>
+          <button id="btn-refresh-dashboard" class="btn btn-secondary">Làm mới</button>
+        </div>
+
+        <div class="kpi-grid" id="dashboard-kpis"></div>
+
+        <div class="two-col">
+          <div class="card">
+            <h3>Cấu hình Lịch Cập nhật Tự động (Scheduler)</h3>
+            <form id="sync-settings-form" class="stack-form">
+              <label class="checkbox-row">
+                <input type="checkbox" id="sync-enabled" />
+                Bật tự động quét cập nhật giá &amp; tồn kho theo chu kỳ
+              </label>
+              <div class="form-row">
+                <label>
+                  Chu kỳ quét (giờ)
+                  <input type="number" id="sync-interval" min="1" max="168" value="12" />
+                </label>
+                <label>
+                  Nhà bán lẻ mục tiêu
+                  <select id="sync-retailer">
+                    <option value="all">Tất cả (all)</option>
+                    <option value="fpt">FPT Shop (fpt)</option>
+                    <option value="tgdd">Thế Giới Di Động (tgdd)</option>
+                    <option value="cellphones">CellphoneS (cellphones)</option>
+                  </select>
+                </label>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="sync-rebuild-on-change" checked />
+                Tự động đồng bộ ChromaDB khi phát hiện giá/tồn kho thay đổi
+              </label>
+              <div id="sync-schedule-meta" class="muted small-text"></div>
+              <div class="btn-row admin-only">
+                <button type="submit" class="btn btn-primary">Lưu cấu hình lịch</button>
+              </div>
+            </form>
+            <hr class="divider" />
+            <div class="btn-row admin-only">
+              <button id="btn-trigger-refresh" class="btn btn-accent">Đồng bộ giá &amp; tồn kho ngay</button>
+              <button id="btn-trigger-reindex" class="btn btn-secondary">Đồng bộ toàn bộ ChromaDB</button>
+            </div>
+            <p class="muted small-text" style="margin-top:8px;">
+              Lưu ý: Vẫn tương thích Windows Task Scheduler (<code>scripts/install-crawl-tasks.ps1</code>) khi tắt máy chủ Admin.
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="card-header-inline">
+              <h3>Tiến trình &amp; Log Đồng bộ</h3>
+              <span id="sync-running-badge" class="status-pill">Đang rảnh</span>
+            </div>
+            <div id="sync-job-meta" class="muted small-text" style="margin-bottom:8px;"></div>
+            <pre id="sync-log-box" class="log-box">Chưa có log trong phiên làm việc này.</pre>
+          </div>
+        </div>
+
+        <div class="two-col" style="margin-top:16px;">
+          <div class="card">
+            <h3>Lịch sử Crawl / Refresh gần nhất</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>ID</th><th>Loại</th><th>Nguồn</th><th>Trạng thái</th><th>Kết quả</th><th>Thời gian</th></tr>
+                </thead>
+                <tbody id="crawl-runs-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Lỗi Crawl gần đây</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Run</th><th>Loại lỗi</th><th>Thông báo</th></tr>
+                </thead>
+                <tbody id="crawl-errors-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: PRODUCTS -->
+      <section id="tab-products" class="tab-panel hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Catalog Sản phẩm (33 cột chuẩn)</h2>
+            <p class="muted">Chỉ sản phẩm <code>in_stock</code> được đồng bộ vào ChromaDB. Ẩn/Hết hàng sẽ tự gỡ khỏi RAG nhưng giữ lịch sử giá.</p>
+          </div>
+          <button id="btn-new-product" class="btn btn-primary editor-only">+ Thêm sản phẩm</button>
+        </div>
+
+        <div class="card filter-bar">
+          <input type="text" id="prod-search" placeholder="Tìm theo ID, hãng, model, CPU..." />
+          <select id="prod-filter-category">
+            <option value="">Tất cả danh mục</option>
+            <option value="laptop">Laptop</option>
+            <option value="smartphone">Smartphone</option>
+            <option value="tablet">Tablet</option>
+          </select>
+          <select id="prod-filter-brand">
+            <option value="">Tất cả hãng</option>
+          </select>
+          <select id="prod-filter-status">
+            <option value="">Tất cả trạng thái</option>
+            <option value="in_stock">Còn hàng (in_stock)</option>
+            <option value="out_of_stock">Hết hàng (out_of_stock)</option>
+            <option value="preorder">Đặt trước (preorder)</option>
+            <option value="discontinued">Ngừng kinh doanh</option>
+          </select>
+          <button id="btn-filter-products" class="btn btn-secondary">Lọc</button>
+        </div>
+
+        <div class="card">
+          <div id="products-summary" class="muted small-text" style="margin-bottom:10px;"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th><th>Loại</th><th>Sản phẩm</th><th>Cấu hình chính</th>
+                  <th>Giá VND</th><th>Trạng thái</th><th>Nguồn giá</th><th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="products-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: KNOWLEDGE ARTICLES -->
+      <section id="tab-articles" class="tab-panel hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Kho Tài liệu Tư vấn Chung (Cẩm nang / FAQ)</h2>
+            <p class="muted">Bài viết ở trạng thái <code>published</code> được tự động chunk và nhúng vào collection <code>advisory_knowledge</code>.</p>
+          </div>
+          <button id="btn-new-article" class="btn btn-primary editor-only">+ Viết / Upload cẩm nang</button>
+        </div>
+
+        <div class="card filter-bar">
+          <input type="text" id="art-search" placeholder="Tìm tiêu đề, nội dung, tag..." />
+          <select id="art-filter-topic">
+            <option value="">Tất cả chủ đề</option>
+            <option value="laptop">Laptop</option>
+            <option value="smartphone">Smartphone</option>
+            <option value="tablet">Tablet</option>
+            <option value="general">Chung (general)</option>
+          </select>
+          <select id="art-filter-status">
+            <option value="">Tất cả trạng thái</option>
+            <option value="published">Đã xuất bản (published)</option>
+            <option value="draft">Nháp (draft)</option>
+            <option value="archived">Lưu trữ (archived)</option>
+          </select>
+          <button id="btn-filter-articles" class="btn btn-secondary">Lọc</button>
+        </div>
+
+        <div class="card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Tiêu đề &amp; Tags</th><th>Chủ đề</th><th>Trạng thái</th><th>Cập nhật</th><th>Thao tác</th></tr>
+              </thead>
+              <tbody id="articles-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: CSV & STAGING -->
+      <section id="tab-csv-staging" class="tab-panel hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Nhập/Xuất CSV &amp; Duyệt ứng viên Staging</h2>
+            <p class="muted">Sao lưu catalog, nhập dữ liệu hàng loạt qua kiểm định hoặc duyệt sản phẩm mới quét từ nhà bán lẻ.</p>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <h3>Xuất &amp; Nhập CSV Canonical (33 cột)</h3>
+            <p class="muted small-text">Hệ thống kiểm định toàn bộ schema và URL nguồn chính hãng trước khi ghi vào PostgreSQL.</p>
+            <div class="btn-row" style="margin-bottom:14px;">
+              <a href="/api/products/export/csv" class="btn btn-secondary" download>Tải xuống CSV Backup</a>
+            </div>
+            <div class="editor-only">
+              <label>
+                Chọn file CSV để kiểm định / import
+                <input type="file" id="csv-upload-file" accept=".csv" />
+              </label>
+              <div class="btn-row" style="margin-top:10px;">
+                <button id="btn-csv-dryrun" class="btn btn-secondary">Kiểm định thử (Dry-run)</button>
+                <button id="btn-csv-import" class="btn btn-primary">Import &amp; Đồng bộ ChromaDB</button>
+              </div>
+            </div>
+            <div id="csv-result-box" class="result-box hidden"></div>
+          </div>
+
+          <div class="card">
+            <h3>Bộ lọc Ứng viên Staging (<code>data/staging/retail</code>)</h3>
+            <div class="stack-form">
+              <div class="form-row">
+                <label>
+                  Nhà bán lẻ
+                  <select id="stg-retailer">
+                    <option value="">Tất cả</option>
+                    <option value="fpt">FPT Shop</option>
+                    <option value="tgdd">Thế Giới Di Động</option>
+                    <option value="cellphones">CellphoneS</option>
+                  </select>
+                </label>
+                <label>
+                  Danh mục
+                  <select id="stg-category">
+                    <option value="">Tất cả</option>
+                    <option value="laptop">Laptop</option>
+                    <option value="smartphone">Smartphone</option>
+                    <option value="tablet">Tablet</option>
+                  </select>
+                </label>
+              </div>
+              <label>
+                Tìm kiếm tên / SKU
+                <input type="text" id="stg-search" placeholder="Tên sản phẩm, hãng, SKU..." />
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="stg-only-new" checked />
+                Chỉ hiện ứng viên chưa có trong Catalog PostgreSQL
+              </label>
+              <button id="btn-filter-staging" class="btn btn-secondary">Tải danh sách ứng viên</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div id="staging-summary" class="muted small-text" style="margin-bottom:10px;"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Nguồn</th><th>Loại</th><th>Tên sản phẩm &amp; SKU</th><th>Giá bán</th><th>Kho</th><th>Trạng thái Catalog</th><th>Thao tác</th></tr>
+              </thead>
+              <tbody id="staging-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: USERS & AUDIT LOGS -->
+      <section id="tab-users-audit" class="tab-panel hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Tài khoản RBAC &amp; Nhật ký Thao tác</h2>
+            <p class="muted">Phân quyền 3 vai trò (<code>admin</code>, <code>editor</code>, <code>viewer</code>) và truy vết mọi thay đổi tri thức.</p>
+          </div>
+          <button id="btn-new-user" class="btn btn-primary admin-only">+ Tạo tài khoản</button>
+        </div>
+
+        <div class="card admin-only-block" id="users-card" style="margin-bottom:16px;">
+          <h3>Danh sách Tài khoản Quản trị</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Tên đăng nhập</th><th>Họ tên</th><th>Vai trò</th><th>Trạng thái</th><th>Đăng nhập gần nhất</th><th>Thao tác</th></tr>
+              </thead>
+              <tbody id="users-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-inline">
+            <h3>Nhật ký Thao tác (Audit Logs)</h3>
+            <div class="btn-row">
+              <select id="audit-entity-filter">
+                <option value="">Tất cả đối tượng</option>
+                <option value="product">Sản phẩm</option>
+                <option value="article">Cẩm nang</option>
+                <option value="sync">Đồng bộ</option>
+                <option value="user">Tài khoản</option>
+                <option value="auth">Đăng nhập</option>
+              </select>
+              <button id="btn-refresh-audit" class="btn btn-secondary btn-sm">Làm mới</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Thời gian</th><th>Tài khoản</th><th>Hành động</th><th>Đối tượng</th><th>Mô tả</th></tr>
+              </thead>
+              <tbody id="audit-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: PRODUCT CREATE / EDIT -->
+  <div id="product-modal" class="modal hidden">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3 id="product-modal-title">Thêm sản phẩm mới</h3>
+        <button class="btn-close" data-close-modal="product-modal">&times;</button>
+      </div>
+      <form id="product-form" class="modal-body">
+        <input type="hidden" id="pm-mode" value="create" />
+        <div class="form-grid-3">
+          <label>Loại (category)*
+            <select id="pf-category" name="category" required>
+              <option value="laptop">laptop</option>
+              <option value="smartphone">smartphone</option>
+              <option value="tablet">tablet</option>
+            </select>
+          </label>
+          <label>Mã ID*
+            <div class="input-with-btn">
+              <input type="text" id="pf-id" name="id" required placeholder="LAP050" />
+              <button type="button" id="btn-suggest-id" class="btn btn-secondary btn-sm">Gợi ý ID</button>
+            </div>
+          </label>
+          <label>Trạng thái tồn kho*
+            <select id="pf-availability_status" name="availability_status" required>
+              <option value="in_stock">in_stock</option>
+              <option value="out_of_stock">out_of_stock</option>
+              <option value="preorder">preorder</option>
+              <option value="discontinued">discontinued</option>
+            </select>
+          </label>
+          <label>Hãng (brand)* <input type="text" name="brand" id="pf-brand" required /></label>
+          <label>Model* <input type="text" name="model" id="pf-model" required /></label>
+          <label>Giá VND (số nguyên)* <input type="number" name="estimated_price_vnd" id="pf-estimated_price_vnd" min="1" required /></label>
+        </div>
+
+        <details open class="form-group-box">
+          <summary>Thông số kỹ thuật</summary>
+          <div class="form-grid-3">
+            <label>CPU (processor)* <input type="text" name="processor" id="pf-processor" required /></label>
+            <label>RAM* <input type="text" name="ram" id="pf-ram" required /></label>
+            <label>Lưu trữ (storage)* <input type="text" name="storage" id="pf-storage" required /></label>
+            <label>Màn hình (display)* <input type="text" name="display" id="pf-display" required /></label>
+            <label>Đồ họa (graphics) <input type="text" name="graphics" id="pf-graphics" /></label>
+            <label>Hệ điều hành (os)* <input type="text" name="os" id="pf-os" required /></label>
+            <label>Pin ước tính (laptop) <input type="text" name="estimated_battery_life" id="pf-estimated_battery_life" /></label>
+            <label>Dung lượng pin (mAh/Wh) <input type="text" name="battery_capacity" id="pf-battery_capacity" /></label>
+            <label>Sạc (charging)* <input type="text" name="charging" id="pf-charging" required /></label>
+            <label>Camera (phone/tablet) <input type="text" name="camera" id="pf-camera" /></label>
+            <label>Trọng lượng (weight)* <input type="text" name="weight" id="pf-weight" required /></label>
+            <label>Kết nối (connectivity)* <input type="text" name="connectivity" id="pf-connectivity" required /></label>
+          </div>
+        </details>
+
+        <details open class="form-group-box">
+          <summary>Nội dung tư vấn (tự sinh rag_document khi lưu)</summary>
+          <div class="form-grid-2">
+            <label>Phù hợp cho (recommended_for)* <textarea name="recommended_for" id="pf-recommended_for" rows="2" required></textarea></label>
+            <label>Mô tả (description)* <textarea name="description" id="pf-description" rows="2" required></textarea></label>
+            <label>Ưu điểm (advantages)* <textarea name="advantages" id="pf-advantages" rows="2" required></textarea></label>
+            <label>Hạn chế (limitations)* <textarea name="limitations" id="pf-limitations" rows="2" required></textarea></label>
+          </div>
+          <label>Lời khuyên mua (buying_advice)* <textarea name="buying_advice" id="pf-buying_advice" rows="2" required></textarea></label>
+        </details>
+
+        <details open class="form-group-box">
+          <summary>Nguồn xác minh chính hãng &amp; Giá bán lẻ</summary>
+          <div class="form-grid-3">
+            <label>Tên nguồn spec* <input type="text" name="spec_source_name" id="pf-spec_source_name" required /></label>
+            <label>URL chính hãng (HTTPS)* <input type="url" name="spec_source_url" id="pf-spec_source_url" required placeholder="https://www.asus.com/..." /></label>
+            <label>Ngày kiểm spec* <input type="date" name="spec_verified_at" id="pf-spec_verified_at" required /></label>
+            <label>Nhà bán lẻ* <input type="text" name="price_source_name" id="pf-price_source_name" required /></label>
+            <label>URL giá bán lẻ (HTTPS)* <input type="url" name="price_source_url" id="pf-price_source_url" required placeholder="https://fptshop.com.vn/..." /></label>
+            <label>SKU nhà bán lẻ* <input type="text" name="price_source_product_id" id="pf-price_source_product_id" required /></label>
+            <label>Ngày kiểm giá* <input type="date" name="price_checked_at" id="pf-price_checked_at" required /></label>
+            <label>Ngày kiểm kho* <input type="date" name="availability_checked_at" id="pf-availability_checked_at" required /></label>
+            <label>Giá hiển thị (tự định dạng) <input type="text" name="price_display_vnd" id="pf-price_display_vnd" readonly /></label>
+          </div>
+        </details>
+
+        <div id="product-history-box" class="form-group-box hidden">
+          <div class="strong-label">Lịch sử biến động giá &amp; tồn kho</div>
+          <div id="product-history-list" class="small-text muted"></div>
+        </div>
+
+        <div id="product-form-error" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="product-modal">Hủy</button>
+          <button type="submit" class="btn btn-primary">Lưu &amp; Đồng bộ ChromaDB</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: KNOWLEDGE ARTICLE CREATE / EDIT -->
+  <div id="article-modal" class="modal hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="article-modal-title">Soạn cẩm nang tư vấn</h3>
+        <button class="btn-close" data-close-modal="article-modal">&times;</button>
+      </div>
+      <form id="article-form" class="modal-body stack-form">
+        <input type="hidden" id="af-id" value="" />
+        <input type="hidden" id="af-source-filename" value="" />
+        <div class="upload-banner">
+          <label class="small-text">Nhập nhanh nội dung từ file <code>.md</code>, <code>.txt</code> hoặc <code>.pdf</code> (tùy chọn):
+            <div class="input-with-btn" style="margin-top:6px;">
+              <input type="file" id="af-upload-file" accept=".md,.markdown,.txt,.pdf" />
+              <button type="button" id="btn-extract-file" class="btn btn-secondary btn-sm">Trích xuất vào form</button>
+            </div>
+          </label>
+        </div>
+        <label>Tiêu đề bài viết*
+          <input type="text" id="af-title" required placeholder="VD: Tiêu chí chọn laptop cho sinh viên Marketing" />
+        </label>
+        <div class="form-row">
+          <label>Chủ đề
+            <select id="af-topic">
+              <option value="laptop">laptop</option>
+              <option value="smartphone">smartphone</option>
+              <option value="tablet">tablet</option>
+              <option value="general">general</option>
+            </select>
+          </label>
+          <label>Trạng thái
+            <select id="af-status">
+              <option value="published">published (Đưa vào Chatbot RAG)</option>
+              <option value="draft">draft (Nháp)</option>
+              <option value="archived">archived (Ẩn)</option>
+            </select>
+          </label>
+        </div>
+        <label>Tags (ngăn cách bởi dấu phẩy)
+          <input type="text" id="af-tags" placeholder="sinh viên, marketing, pin lâu" />
+        </label>
+        <label>Nội dung Markdown / Text*
+          <textarea id="af-content" rows="10" required placeholder="Nhập nội dung tiêu chí, lưu ý chọn mua..."></textarea>
+        </label>
+        <div id="article-form-error" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="article-modal">Hủy</button>
+          <button type="submit" class="btn btn-primary">Lưu &amp; Đồng bộ RAG</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: USER CREATE / EDIT -->
+  <div id="user-modal" class="modal hidden">
+    <div class="modal-dialog modal-sm">
+      <div class="modal-header">
+        <h3 id="user-modal-title">Tạo tài khoản</h3>
+        <button class="btn-close" data-close-modal="user-modal">&times;</button>
+      </div>
+      <form id="user-form" class="modal-body stack-form">
+        <input type="hidden" id="uf-id" value="" />
+        <label>Tên đăng nhập*
+          <input type="text" id="uf-username" required />
+        </label>
+        <label>Họ tên
+          <input type="text" id="uf-full_name" />
+        </label>
+        <label>Vai trò
+          <select id="uf-role">
+            <option value="admin">admin (Toàn quyền)</option>
+            <option value="editor">editor (Biên tập nội dung)</option>
+            <option value="viewer">viewer (Chỉ xem)</option>
+          </select>
+        </label>
+        <label>Mật khẩu <span id="uf-password-hint" class="muted small-text"></span>
+          <input type="password" id="uf-password" minlength="4" />
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="uf-is_active" checked />
+          Kích hoạt tài khoản
+        </label>
+        <div id="user-form-error" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="user-modal">Hủy</button>
+          <button type="submit" class="btn btn-primary">Lưu tài khoản</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CHANGE OWN PASSWORD -->
+  <div id="password-modal" class="modal hidden">
+    <div class="modal-dialog modal-sm">
+      <div class="modal-header">
+        <h3>Đổi mật khẩu</h3>
+        <button class="btn-close" data-close-modal="password-modal">&times;</button>
+      </div>
+      <form id="password-form" class="modal-body stack-form">
+        <label>Mật khẩu hiện tại*
+          <input type="password" id="pw-current" required />
+        </label>
+        <label>Mật khẩu mới (>= 4 ký tự)*
+          <input type="password" id="pw-new" minlength="4" required />
+        </label>
+        <div id="pw-error" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="password-modal">Hủy</button>
+          <button type="submit" class="btn btn-primary">Cập nhật</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

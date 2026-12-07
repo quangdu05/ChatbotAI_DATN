@@ -18,16 +18,31 @@ from product_advisor.config import (
     deepseek_base_url,
     deepseek_model,
     llm_disable_thinking,
+    llm_max_tokens,
+    llm_temperature,
+    llm_top_k,
+    llm_top_p,
 )
 from product_advisor.llm.prompts import (
     ADVISOR_CHAT_PROMPT,
     CONTEXTUALIZE_PROMPT,
+    EMPTY_FOLLOW_UP_PROMPT,
+    GENERAL_ADVICE_PROMPT,
+    QUERY_UNDERSTANDING_PROMPT,
     SUMMARIZE_HISTORY_PROMPT,
     build_prompt,
+    format_filter_vi,
+    format_knowledge_context,
     format_last_products_brief,
+    format_price_constraint_vi,
     format_products_context,
 )
 from product_advisor.rag.filters import extract_filter
+from product_advisor.rag.query_understanding import (
+    QueryUnderstandingResult,
+    is_rule_general_advice,
+    merge_llm_query_analysis,
+)
 
 
 DEEPSEEK_MODEL = deepseek_model()
@@ -68,12 +83,65 @@ _NEW_SEARCH_CUE_PATTERN = re.compile(
     r"lựa\s+chọn\s+khác|lua\s+chon\s+khac|loại\s+khác|loai\s+khac"
     r")\b"
 )
+_REMOVE_PRICE_CUE_PATTERN = re.compile(
+    r"(?:"
+    r"bỏ\s+giới\s+hạn\s+giá|bo\s+gioi\s+han\s+gia|"
+    r"không\s+giới\s+hạn\s+giá|khong\s+gioi\s+han\s+gia|"
+    r"không\s+cần\s+giới\s+hạn\s+giá|khong\s+can\s+gioi\s+han\s+gia|"
+    r"không\s+quan\s+trọng\s+giá|khong\s+quan\s+trong\s+gia|"
+    r"mọi\s+mức\s+giá|moi\s+muc\s+gia|"
+    r"tất\s+cả\s+mức\s+giá|tat\s+ca\s+muc\s+gia|"
+    r"giá\s+nào\s+cũng\s+được|gia\s+nao\s+cung\s+duoc|"
+    r"mức\s+giá\s+khác|muc\s+gia\s+khac|tầm\s+giá\s+khác|tam\s+gia\s+khac"
+    r")"
+)
+def is_general_advice_question(question: str) -> bool:
+    """Nhận diện câu hỏi kinh nghiệm/tiêu chí chọn mua chung (không tìm SKU cụ thể)."""
+    return is_rule_general_advice(question)
+
+
+def refine_query_understanding_with_llm(
+    llm: BaseChatModel | None,
+    rule_result: QueryUnderstandingResult,
+    *,
+    has_knowledge_base: bool = False,
+) -> QueryUnderstandingResult:
+    """Bổ sung hiểu ngữ nghĩa bằng LLM Structured Output và kiểm chứng qua rule schema."""
+    if llm is None:
+        return rule_result
+
+    prompt_value = QUERY_UNDERSTANDING_PROMPT.invoke(
+        {
+            "question": rule_result.original_query,
+            "rule_entities_json": json.dumps(
+                rule_result.to_dict()["entities"],
+                ensure_ascii=False,
+            ),
+        }
+    )
+    try:
+        response = llm.invoke(prompt_value)
+        raw_text = _message_text(getattr(response, "content", response))
+        payload_text = _extract_json_payload(raw_text)
+        if not payload_text:
+            return rule_result
+        parsed = json.loads(payload_text)
+        if not isinstance(parsed, dict):
+            return rule_result
+    except Exception:
+        return rule_result
+
+    return merge_llm_query_analysis(
+        rule_result,
+        parsed,
+        has_knowledge_base=has_knowledge_base,
+    )
 
 
 class TurnContextDecision(BaseModel):
     """Kết quả phân tích ngữ cảnh lượt hỏi hiện tại."""
 
-    mode: Literal["retrieve_new", "follow_up_products"] = "retrieve_new"
+    mode: Literal["retrieve_new", "follow_up_products", "smalltalk", "out_of_scope"] = "retrieve_new"
     standalone_query: str
 
 
@@ -136,33 +204,107 @@ def _extract_json_payload(raw_text: str) -> str | None:
     return None
 
 
+def _disable_thinking_extra_body(base_url: str) -> dict[str, object]:
+    """Chọn payload tắt thinking theo chuẩn từng nhà cung cấp API."""
+    url = base_url.casefold()
+    if "api.deepseek.com" in url:
+        return {"thinking": {"type": "disabled"}}
+    if "nvidia.com" in url or "localhost" in url or "127.0.0.1" in url:
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    if "openrouter.ai" in url:
+        return {"reasoning": {"enabled": False}}
+    return {}
+
+
 def create_chat_model(
     model_name: str | None = None,
     *,
-    temperature: float = 0.2,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    max_tokens: int | None = None,
 ) -> ChatOpenAI:
     """Tạo LangChain ChatOpenAI trỏ tới endpoint DeepSeek/OpenAI-compatible."""
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
         raise ValueError("Thiếu DEEPSEEK_API_KEY trong file .env.")
 
+    resolved_temperature = llm_temperature() if temperature is None else temperature
+    resolved_top_p = llm_top_p() if top_p is None else top_p
+    resolved_top_k = llm_top_k() if top_k is None else top_k
+    resolved_max_tokens = llm_max_tokens() if max_tokens is None else max_tokens
+    base_url = deepseek_base_url()
+
     kwargs: dict[str, object] = {
         "model": model_name or deepseek_model(),
         "api_key": api_key,
-        "base_url": deepseek_base_url(),
-        "temperature": temperature,
+        "base_url": base_url,
+        "temperature": resolved_temperature,
         "timeout": 130.0,
         "max_retries": 0,
     }
+    if resolved_top_p is not None:
+        kwargs["top_p"] = resolved_top_p
+    if resolved_max_tokens is not None:
+        kwargs["max_tokens"] = resolved_max_tokens
+
+    extra_body: dict[str, object] = {}
     if llm_disable_thinking():
-        kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        extra_body.update(_disable_thinking_extra_body(base_url))
+    if resolved_top_k is not None and resolved_top_k > 0:
+        extra_body["top_k"] = resolved_top_k
+    if extra_body:
+        kwargs["extra_body"] = extra_body
     return ChatOpenAI(**kwargs)
+
+
+def _carry_forward_constraints(
+    query: str,
+    *,
+    raw_question: str,
+    history: Sequence[BaseMessage],
+    last_where: dict | None,
+) -> str:
+    """Bảo đảm giữ lại category (nếu chưa có) và mức giá cũ nếu người dùng không đổi."""
+    raw_filter = extract_filter(raw_question)
+    current_filter = extract_filter(query)
+    removes_price = bool(_REMOVE_PRICE_CUE_PATTERN.search(raw_question.casefold()))
+
+    updated = query.strip()
+    if not _has_filter_key(raw_filter, "category") and not _has_filter_key(
+        current_filter, "category"
+    ):
+        carried_category = _extract_category_from_filter(last_where)
+        if not carried_category:
+            for message in reversed(history):
+                if getattr(message, "type", "") != "human":
+                    continue
+                hist_text = _message_text(getattr(message, "content", ""))
+                if not hist_text:
+                    continue
+                carried_category = _extract_category_from_filter(extract_filter(hist_text))
+                if carried_category:
+                    break
+        if carried_category and carried_category in _CATEGORY_QUERY_TERMS:
+            updated = f"{_CATEGORY_QUERY_TERMS[carried_category]} {updated}".strip()
+
+    if (
+        not _has_filter_key(raw_filter, "price_vnd")
+        and not removes_price
+        and not _has_filter_key(current_filter, "price_vnd")
+    ):
+        carried_price = format_price_constraint_vi(last_where)
+        if carried_price:
+            updated = f"{updated} {carried_price}".strip()
+
+    return updated
 
 
 def fallback_contextualize(
     question: str,
     history: Sequence[BaseMessage],
     last_products: Sequence[dict],
+    last_where: dict | None = None,
 ) -> TurnContextDecision:
     """Phân tích ngữ cảnh bằng luật cục bộ khi không dùng hoặc lỗi LLM."""
     clean_question = question.strip()
@@ -188,20 +330,12 @@ def fallback_contextualize(
             standalone_query=clean_question,
         )
 
-    standalone_query = clean_question
-    if not has_new_category:
-        for message in reversed(history):
-            if getattr(message, "type", "") != "human":
-                continue
-            hist_text = _message_text(getattr(message, "content", ""))
-            if not hist_text:
-                continue
-            hist_category = _extract_category_from_filter(extract_filter(hist_text))
-            if hist_category and hist_category in _CATEGORY_QUERY_TERMS:
-                category_term = _CATEGORY_QUERY_TERMS[hist_category]
-                standalone_query = f"{category_term} {clean_question}"
-                break
-
+    standalone_query = _carry_forward_constraints(
+        clean_question,
+        raw_question=clean_question,
+        history=history,
+        last_where=last_where,
+    )
     return TurnContextDecision(
         mode="retrieve_new",
         standalone_query=standalone_query,
@@ -241,13 +375,20 @@ def contextualize_question(
     summary_text: str,
     history: Sequence[BaseMessage],
     last_products: Sequence[dict],
+    last_where: dict | None = None,
 ) -> TurnContextDecision:
     """Dùng LLM phân loại lượt hỏi và viết standalone_query, tự fallback nếu lỗi."""
-    fallback = fallback_contextualize(question, history, last_products)
+    fallback = fallback_contextualize(
+        question,
+        history,
+        last_products,
+        last_where=last_where,
+    )
     prompt_value = CONTEXTUALIZE_PROMPT.invoke(
         {
             "question": question,
             "summary_text": summary_text.strip() or "Chưa có tóm tắt.",
+            "last_filter_description": format_filter_vi(last_where) or "Chưa có bộ lọc.",
             "history": list(history),
             "last_products_brief": format_last_products_brief(last_products),
         }
@@ -259,12 +400,63 @@ def contextualize_question(
     except Exception:
         return fallback
 
-    if decision.mode == "follow_up_products" and not last_products:
+    mode = decision.mode
+    if mode in {"smalltalk", "out_of_scope"}:
         return TurnContextDecision(
-            mode="retrieve_new",
-            standalone_query=decision.standalone_query,
+            mode=mode,
+            standalone_query=question.strip() or decision.standalone_query,
         )
-    return decision
+
+    if mode == "follow_up_products" and not last_products:
+        mode = "retrieve_new"
+
+    if mode == "retrieve_new":
+        guarded_query = _carry_forward_constraints(
+            decision.standalone_query,
+            raw_question=question,
+            history=history,
+            last_where=last_where,
+        )
+        return TurnContextDecision(mode="retrieve_new", standalone_query=guarded_query)
+
+    return TurnContextDecision(
+        mode="follow_up_products",
+        standalone_query=decision.standalone_query,
+    )
+
+
+def generate_empty_followup_answer(
+    llm: BaseChatModel | None,
+    *,
+    question: str,
+    where_filter: dict | None,
+    history: Sequence[BaseMessage],
+    summary_text: str = "",
+) -> str:
+    """Giải thích khi vẫn không có sản phẩm ở mức giá đang hỏi và gợi ý đổi mức giá."""
+    filter_description = format_filter_vi(where_filter) or "yêu cầu hiện tại"
+    fallback_answer = (
+        f"Hiện không có sản phẩm nào ở mức {filter_description} như bạn yêu cầu phía trên, "
+        "nên mình chưa thể chọn hay so sánh theo tiêu chí bạn vừa hỏi. "
+        "Bạn có muốn tìm ở mức giá khác không?"
+    )
+    if llm is None:
+        return fallback_answer
+
+    prompt_value = EMPTY_FOLLOW_UP_PROMPT.invoke(
+        {
+            "question": question,
+            "filter_description": filter_description,
+            "summary_text": summary_text.strip() or "Chưa có tóm tắt.",
+            "history": list(history),
+        }
+    )
+    try:
+        response = llm.invoke(prompt_value)
+        answer = _message_text(getattr(response, "content", response))
+    except Exception:
+        return fallback_answer
+    return answer or fallback_answer
 
 
 def generate_chat_answer(
@@ -287,6 +479,51 @@ def generate_chat_answer(
             "history": list(history),
             "summary_text": summary_text.strip() or "Chưa có tóm tắt.",
             "mode": mode,
+        }
+    )
+    response = llm.invoke(prompt_value)
+    answer = _message_text(getattr(response, "content", response))
+    if not answer:
+        raise RuntimeError("DeepSeek không trả về nội dung.")
+    return answer
+
+
+def generate_general_advice_answer(
+    llm: BaseChatModel | None,
+    *,
+    question: str,
+    chunks: Sequence[dict],
+    history: Sequence[BaseMessage],
+    summary_text: str = "",
+) -> str:
+    """Sinh câu trả lời tiêu chí/kinh nghiệm chung chỉ dựa trên kho tài liệu tư vấn."""
+    if not chunks:
+        return (
+            "Hiện kho tài liệu hướng dẫn chưa có bài viết phù hợp với câu hỏi này. "
+            "Nếu bạn cho mình biết loại thiết bị và mức ngân sách dự kiến, "
+            "mình có thể tìm ngay các sản phẩm đang còn hàng để tư vấn cho bạn."
+        )
+
+    if llm is None:
+        titles: list[str] = []
+        excerpts: list[str] = []
+        for chunk in chunks:
+            title = str((chunk.get("metadata") or {}).get("title") or "Tài liệu tư vấn")
+            if title not in titles:
+                titles.append(title)
+            excerpts.append(str(chunk.get("document") or "").strip())
+        source_line = ", ".join(titles)
+        return (
+            f"Thông tin tham khảo từ kho tri thức (Nguồn: {source_line}):\n\n"
+            + "\n\n".join(excerpts)
+        )
+
+    prompt_value = GENERAL_ADVICE_PROMPT.invoke(
+        {
+            "question": question,
+            "knowledge_context": format_knowledge_context(chunks),
+            "history": list(history),
+            "summary_text": summary_text.strip() or "Chưa có tóm tắt.",
         }
     )
     response = llm.invoke(prompt_value)

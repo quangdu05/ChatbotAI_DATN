@@ -1,6 +1,6 @@
 """Hằng số ánh xạ giữa catalog chuẩn và schema PostgreSQL."""
 
-DATABASE_SCHEMA_VERSION = 4
+DATABASE_SCHEMA_VERSION = 5
 
 TECHNICAL_COLUMNS = (
     "processor",

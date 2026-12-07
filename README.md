@@ -7,13 +7,13 @@ tư vấn chỉ từ những sản phẩm đã được truy xuất.
 ## Kiến trúc
 
 ```text
-CSV/website bán lẻ
+CSV/website bán lẻ / Trang quản trị tri thức (FastAPI)
     → chuẩn hóa và kiểm định
-    → PostgreSQL (catalog + lịch sử hội thoại v4)
+    → PostgreSQL (catalog + lịch sử hội thoại + tài liệu tư vấn + RBAC/audit v5)
     → embedding multilingual-e5-small
-    → ChromaDB
-    → LangGraph StateGraph (contextualize → hard filter + semantic retrieval + rerank → DeepSeek ChatOpenAI → rolling summarize)
-    → CLI chat / Streamlit Web UI
+    → ChromaDB (product_catalog + advisory_knowledge, hot-reload)
+    → LangGraph StateGraph (contextualize → hard filter / general_advice → DeepSeek ChatOpenAI → rolling summarize)
+    → CLI chat / Streamlit Web UI (:8501) / FastAPI Knowledge Admin (:8000)
 ```
 
 Hard filter xử lý category, hãng, giá, RAM và bộ nhớ trước khi mô hình ngôn ngữ
@@ -32,12 +32,13 @@ Giá đứng một mình được hiểu là mức giá mục tiêu với biên 
 DATN/
 ├── src/product_advisor/
 │   ├── catalog/       # schema, chuẩn hóa và kiểm định dữ liệu
-│   ├── db/            # kết nối, migration v4, repository và import/export
+│   ├── db/            # kết nối, migration v5, repository catalog/chat/admin
 │   ├── ingestion/     # thu thập và làm mới dữ liệu nhà bán lẻ
-│   ├── rag/           # filter, retrieval, ProductCatalogRetriever, index và evaluation
+│   ├── rag/           # filter, retrieval, ProductCatalogRetriever, KnowledgeRetriever, index & evaluate
 │   ├── llm/           # prompt LangChain và client DeepSeek (ChatOpenAI)
 │   ├── chat/          # LangGraph StateGraph, ChatSessionStore và CLI chat
-│   ├── web/           # giao diện web Streamlit
+│   ├── web/           # giao diện web Streamlit (Chat :8501)
+│   ├── admin/         # trang quản trị tri thức FastAPI (RBAC, cẩm nang, đồng bộ tự động :8000)
 │   ├── config.py      # đường dẫn và cấu hình dùng chung
 │   └── cli.py         # giao diện lệnh thống nhất
 ├── tests/
@@ -146,12 +147,21 @@ summarization các lượt cũ hơn và giữ nguyên `3` lượt gần nhất c
 lịch sử thô trong PostgreSQL schema v4 (`chat_sessions`, `chat_messages`; tự
 động fallback sang RAM nếu PostgreSQL chưa chạy).
 
-Khởi chạy giao diện web Streamlit:
+Khởi chạy giao diện web Streamlit (trang Chat tư vấn):
 
 ```powershell
 .\.venv\Scripts\python.exe -m product_advisor web
 .\.venv\Scripts\python.exe -m product_advisor web --port 8501 --host 127.0.0.1 --headless
 ```
+
+Khởi chạy trang Web Quản trị Nội dung Tri thức (FastAPI + Swagger `/docs`):
+
+```powershell
+.\.venv\Scripts\python.exe -m product_advisor admin
+.\.venv\Scripts\python.exe -m product_advisor admin --port 8000 --host 127.0.0.1
+```
+
+Mặc định `db init` tạo tài khoản khởi tạo `admin` / `admin123` (có thể cấu hình qua `ADMIN_BOOTSTRAP_USERNAME` và `ADMIN_BOOTSTRAP_PASSWORD` trong `.env`) cùng 5 bài cẩm nang tư vấn mẫu. Trang quản trị hỗ trợ RBAC 3 vai trò (`admin`, `editor`, `viewer`), nhật ký thao tác `audit_logs`, quản lý Catalog 33 cột, upload cẩm nang `.md`/`.txt`/`.pdf`, duyệt ứng viên staging, import/export CSV và trình lập lịch đồng bộ tự động ChromaDB (hot-reload sang trang Chat).
 
 ## Kiểm thử
 
@@ -171,11 +181,22 @@ $env:HF_HUB_OFFLINE='1'
   -s tests\integration -p "test_*.py" -v
 ```
 
-Đánh giá retrieval local, không gọi DeepSeek:
+Đánh giá retrieval local, không gọi LLM:
 
 ```powershell
 $env:HF_HUB_OFFLINE='1'
 .\.venv\Scripts\python.exe -m product_advisor evaluate
+.\.venv\Scripts\python.exe -m product_advisor evaluate --qu
+.\.venv\Scripts\python.exe -m product_advisor evaluate --ablation
+```
+
+Đánh giá End-to-End qua LLM và gộp toàn bộ kết quả vào 1 file duy nhất ([full_evaluation_report.md](docs/evaluation/results/full_evaluation_report.md)):
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m product_advisor evaluate --e2e --provider default --profile-name nvidia_nemotron --disable-thinking true --delay-seconds 3.0
+.\.venv\Scripts\python.exe -m product_advisor evaluate --e2e --provider openrouter --profile-name openrouter_ernie --disable-thinking true --delay-seconds 3.0
+.\.venv\Scripts\python.exe -m product_advisor evaluate --merge data/logs/evaluation/e2e_nvidia_nemotron.json data/logs/evaluation/e2e_openrouter_ernie.json --ablation-json data/logs/evaluation/retrieval_ablation.json --output docs/evaluation/results/full_evaluation_report.md
 ```
 
 ## Tài liệu

@@ -8,7 +8,10 @@ Chạy:
     python -m product_advisor index build
 """
 
+import os
 import re
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import chromadb
@@ -17,7 +20,13 @@ from langchain_core.documents import Document
 from sentence_transformers import SentenceTransformer
 
 from product_advisor.catalog.schema import is_product_indexable, validate_product_rows
-from product_advisor.config import CHROMA_DIR, COLLECTION_NAME, EMBEDDING_MODEL
+from product_advisor.config import (
+    CHROMA_DIR,
+    CHROMA_SYNC_MARKER,
+    COLLECTION_NAME,
+    EMBEDDING_MODEL,
+    KNOWLEDGE_COLLECTION_NAME,
+)
 from product_advisor.db.repository import load_product_rows
 
 
@@ -178,26 +187,82 @@ def load_database_documents(database_url: str | None = None) -> list[Document]:
     return rows_to_documents(rows, "postgresql#products")
 
 
+def row_to_document(row: dict, source: str = "postgresql#products") -> Document | None:
+    """Chuyển một sản phẩm đạt chuẩn thành Document nếu đang còn hàng."""
+    docs = rows_to_documents([row], source)
+    return docs[0] if docs else None
+
+
+def touch_chroma_sync_marker(chroma_dir: Path = CHROMA_DIR) -> None:
+    """Cập nhật file đánh dấu phiên bản sync để tiến trình chat (Streamlit) tự reload."""
+    chroma_dir.mkdir(parents=True, exist_ok=True)
+    marker_path = (
+        CHROMA_SYNC_MARKER
+        if chroma_dir == CHROMA_DIR
+        else chroma_dir / CHROMA_SYNC_MARKER.name
+    )
+    payload = datetime.now(timezone.utc).isoformat()
+    handle, temporary_name = tempfile.mkstemp(
+        prefix=".sync-",
+        suffix=".tmp",
+        dir=chroma_dir,
+        text=True,
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(payload)
+        os.replace(temporary_name, marker_path)
+    except Exception:
+        Path(temporary_name).unlink(missing_ok=True)
+        raise
+
+
+def get_chroma_sync_stamp(chroma_dir: Path = CHROMA_DIR) -> tuple[int, int]:
+    """Trả về dấu thời gian thay đổi của ChromaDB để nhận biết bản cập nhật mới."""
+    marker_path = (
+        CHROMA_SYNC_MARKER
+        if chroma_dir == CHROMA_DIR
+        else chroma_dir / CHROMA_SYNC_MARKER.name
+    )
+    sqlite_path = chroma_dir / "chroma.sqlite3"
+    marker_ns = marker_path.stat().st_mtime_ns if marker_path.exists() else 0
+    sqlite_ns = sqlite_path.stat().st_mtime_ns if sqlite_path.exists() else 0
+    return (marker_ns, sqlite_ns)
+
+
+def _get_or_create_cosine_collection(
+    client: chromadb.ClientAPI,
+    collection_name: str,
+) -> tuple[chromadb.Collection, bool]:
+    """Lấy collection cosine hiện có hoặc tạo mới; trả về (collection, recreated)."""
+    try:
+        existing = client.get_collection(name=collection_name)
+        config = existing.configuration_json
+        space = config.get("hnsw", {}).get("space") if isinstance(config, dict) else None
+        if space == "cosine":
+            return existing, False
+        client.delete_collection(collection_name)
+        print(f"Đã xóa collection cũ '{collection_name}' (hnsw:space={space!r}).")
+    except NotFoundError:
+        print(f"Chưa có collection '{collection_name}', sẽ tạo mới.")
+
+    collection = client.create_collection(
+        name=collection_name,
+        metadata={"hnsw:space": "cosine"},
+    )
+    return collection, True
+
+
 def build_index(
     documents: list[Document],
     model: SentenceTransformer,
+    *,
+    chroma_dir: Path = CHROMA_DIR,
+    collection_name: str = COLLECTION_NAME,
 ) -> chromadb.Collection:
-    """Tạo lại collection và ghi toàn bộ document kèm vector vào ChromaDB."""
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-
-    # Collection cũ có thể đang dùng L2 hoặc metadata kiểu chuỗi.
-    # Phải xóa và tạo lại vì hnsw:space không đổi được tại chỗ.
-    try:
-        client.delete_collection(COLLECTION_NAME)
-        print(f"Đã xóa collection cũ '{COLLECTION_NAME}'.")
-    except NotFoundError:
-        print(f"Chưa có collection '{COLLECTION_NAME}', sẽ tạo mới.")
-
-    collection = client.create_collection(
-        name=COLLECTION_NAME,
-        # Cosine phù hợp với embedding đã normalize của E5.
-        metadata={"hnsw:space": "cosine"},
-    )
+    """Đồng bộ toàn bộ document sản phẩm vào ChromaDB tại chỗ (không gãy handle đang mở)."""
+    client = chromadb.PersistentClient(path=str(chroma_dir))
+    collection, _ = _get_or_create_cosine_collection(client, collection_name)
 
     for start in range(0, len(documents), BATCH_SIZE):
         batch = documents[start : start + BATCH_SIZE]
@@ -219,7 +284,99 @@ def build_index(
         )
         print(f"  Đã index {min(start + BATCH_SIZE, len(documents))}/{len(documents)}")
 
+    current_ids = {doc.metadata["id"] for doc in documents}
+    existing_ids = set((collection.get(include=[]) or {}).get("ids") or [])
+    stale_ids = sorted(existing_ids - current_ids)
+    if stale_ids:
+        collection.delete(ids=stale_ids)
+        print(f"  Đã gỡ {len(stale_ids)} document không còn hợp lệ khỏi '{collection_name}'.")
+
+    touch_chroma_sync_marker(chroma_dir)
     return collection
+
+
+def sync_single_product(
+    row: dict,
+    model: SentenceTransformer,
+    *,
+    chroma_dir: Path = CHROMA_DIR,
+    collection_name: str = COLLECTION_NAME,
+) -> str:
+    """Đồng bộ ngay 1 sản phẩm lên ChromaDB (upsert nếu in_stock, delete nếu ngừng/hết hàng)."""
+    product_id = str(row.get("id") or "").strip()
+    if not product_id:
+        raise ValueError("Thiếu id sản phẩm khi đồng bộ ChromaDB.")
+
+    document = row_to_document(row)
+    client = chromadb.PersistentClient(path=str(chroma_dir))
+    collection, _ = _get_or_create_cosine_collection(client, collection_name)
+
+    if document is None:
+        existing = collection.get(ids=[product_id], include=[])
+        if existing and existing.get("ids"):
+            collection.delete(ids=[product_id])
+        touch_chroma_sync_marker(chroma_dir)
+        return "deleted"
+
+    embedding = model.encode(
+        [f"passage: {document.page_content}"],
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    ).tolist()
+    collection.upsert(
+        ids=[product_id],
+        documents=[document.page_content],
+        metadatas=[document.metadata],
+        embeddings=embedding,
+    )
+    touch_chroma_sync_marker(chroma_dir)
+    return "upserted"
+
+
+def delete_product_from_index(
+    product_id: str,
+    *,
+    chroma_dir: Path = CHROMA_DIR,
+    collection_name: str = COLLECTION_NAME,
+) -> None:
+    """Gỡ một product_id khỏi ChromaDB nếu đang tồn tại."""
+    client = chromadb.PersistentClient(path=str(chroma_dir))
+    try:
+        collection = client.get_collection(name=collection_name)
+    except NotFoundError:
+        touch_chroma_sync_marker(chroma_dir)
+        return
+    existing = collection.get(ids=[product_id], include=[])
+    if existing and existing.get("ids"):
+        collection.delete(ids=[product_id])
+    touch_chroma_sync_marker(chroma_dir)
+
+
+def get_chroma_stats(chroma_dir: Path = CHROMA_DIR) -> dict:
+    """Đọc số lượng vector hiện có trong cả catalog sản phẩm lẫn kho cẩm nang."""
+    stats = {
+        "product_count": 0,
+        "knowledge_chunk_count": 0,
+        "collections": {},
+    }
+    if not chroma_dir.exists():
+        return stats
+    try:
+        client = chromadb.PersistentClient(path=str(chroma_dir))
+    except Exception:
+        return stats
+
+    for key, name in (
+        ("product_count", COLLECTION_NAME),
+        ("knowledge_chunk_count", KNOWLEDGE_COLLECTION_NAME),
+    ):
+        try:
+            count = int(client.get_collection(name=name).count())
+        except Exception:
+            count = 0
+        stats[key] = count
+        stats["collections"][name] = count
+    return stats
 
 
 def verify_index(collection: chromadb.Collection, documents: list[Document]) -> None:

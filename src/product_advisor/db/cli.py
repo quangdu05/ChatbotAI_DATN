@@ -45,7 +45,20 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "init":
         initialize_database()
-        print(f"Đã khởi tạo PostgreSQL schema version {DATABASE_SCHEMA_VERSION}.")
+        from product_advisor.db.admin_repository import (
+            ensure_bootstrap_admin,
+            get_sync_settings,
+            seed_default_knowledge_articles,
+        )
+
+        admin_user = ensure_bootstrap_admin()
+        seeded_articles = seed_default_knowledge_articles()
+        get_sync_settings()
+        print(
+            f"Đã khởi tạo PostgreSQL schema version {DATABASE_SCHEMA_VERSION} "
+            f"(admin mặc định: {admin_user['username']}, "
+            f"bài cẩm nang khởi tạo: {seeded_articles})."
+        )
     elif args.command == "import":
         count = import_canonical_directory(args.data_dir)
         print(f"Đã import {count} sản phẩm vào PostgreSQL.")

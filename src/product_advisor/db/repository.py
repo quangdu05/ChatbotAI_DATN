@@ -782,12 +782,10 @@ def append_chat_turn(
             update_clauses = [
                 "title = %s",
                 "last_filter_json = %s",
+                "last_products_json = %s",
                 "updated_at = %s",
             ]
-            update_params: list[object] = [new_title, filter_json, now]
-            if products:
-                update_clauses.append("last_products_json = %s")
-                update_params.append(products_json)
+            update_params: list[object] = [new_title, filter_json, products_json, now]
             if summary_text is not None:
                 update_clauses.append("summary_text = %s")
                 update_params.append(summary_text)
@@ -815,4 +813,293 @@ def delete_chat_session(
                 (session_id,),
             ).fetchone()
     return deleted is not None
+
+
+def get_product_by_id(
+    product_id: str,
+    database_url: str | None = None,
+) -> dict | None:
+    """Return one canonical 33-column product row by id, or None."""
+    initialize_database(database_url)
+    columns = ", ".join(CANONICAL_COLUMNS)
+    with closing(connect_database(database_url)) as connection:
+        row = connection.execute(
+            f"SELECT {columns} FROM product_catalog_flat WHERE id = %s",
+            (product_id,),
+        ).fetchone()
+    return _canonical_row(row) if row is not None else None
+
+
+def next_product_id(
+    category: str,
+    database_url: str | None = None,
+) -> str:
+    """Compute the next sequential canonical ID (e.g. LAP050) for a category."""
+    from product_advisor.catalog.schema import ID_PREFIXES
+
+    clean_category = category.strip().casefold()
+    prefix = ID_PREFIXES.get(clean_category)
+    if not prefix:
+        raise ValueError(f"Category không hợp lệ: {category!r}.")
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        rows = connection.execute(
+            "SELECT id FROM products WHERE category = %s",
+            (clean_category,),
+        ).fetchall()
+    highest = 0
+    for row in rows:
+        raw_id = str(row["id"] or "").strip()
+        if raw_id.startswith(prefix) and raw_id[len(prefix) :].isdigit():
+            highest = max(highest, int(raw_id[len(prefix) :]))
+    return f"{prefix}{highest + 1:03d}"
+
+
+def update_product_status(
+    product_id: str,
+    availability_status: str,
+    *,
+    checked_on: date | None = None,
+    database_url: str | None = None,
+) -> dict | None:
+    """Update availability_status for all offers of a product and record history."""
+    from product_advisor.catalog.schema import AVAILABILITY_STATUSES
+
+    clean_status = availability_status.strip().casefold()
+    if clean_status not in AVAILABILITY_STATUSES:
+        raise ValueError(f"Trạng thái tồn kho không hợp lệ: {availability_status!r}.")
+    check_date = (checked_on or date.today()).isoformat()
+    now = utc_timestamp()
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        with connection.transaction():
+            offers = connection.execute(
+                "SELECT * FROM product_offers WHERE product_id = %s FOR UPDATE",
+                (product_id,),
+            ).fetchall()
+            if not offers:
+                return None
+            for offer in offers:
+                changed = offer["availability_status"] != clean_status
+                connection.execute(
+                    """
+                    UPDATE product_offers SET
+                        availability_status = %s,
+                        availability_checked_at = %s,
+                        updated_at = %s
+                    WHERE offer_id = %s
+                    """,
+                    (clean_status, check_date, now, offer["offer_id"]),
+                )
+                if changed:
+                    connection.execute(
+                        HISTORY_INSERT_SQL,
+                        (
+                            offer["offer_id"],
+                            product_id,
+                            int(offer["estimated_price_vnd"]),
+                            offer["price_display_vnd"],
+                            offer["price_source_name"],
+                            offer["price_source_url"],
+                            offer["price_source_product_id"],
+                            _format_timestamp(offer["price_checked_at"]),
+                            clean_status,
+                            check_date,
+                            now,
+                        ),
+                    )
+    return get_product_by_id(product_id, database_url)
+
+
+def delete_product(
+    product_id: str,
+    database_url: str | None = None,
+) -> bool:
+    """Hard-delete a product and all cascaded specifications, offers, and history."""
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        with connection.transaction():
+            deleted = connection.execute(
+                "DELETE FROM products WHERE id = %s RETURNING id",
+                (product_id,),
+            ).fetchone()
+    return deleted is not None
+
+
+def get_product_price_history(
+    product_id: str,
+    limit: int = 20,
+    database_url: str | None = None,
+) -> list[dict]:
+    """Return chronological price and availability snapshots for a product."""
+    if limit <= 0:
+        return []
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        rows = connection.execute(
+            """
+            SELECT history_id, offer_id, product_id, estimated_price_vnd,
+                   price_display_vnd, price_source_name, price_source_url,
+                   price_source_product_id, price_checked_at,
+                   availability_status, availability_checked_at, recorded_at
+            FROM price_availability_history
+            WHERE product_id = %s
+            ORDER BY history_id DESC
+            LIMIT %s
+            """,
+            (product_id, limit),
+        ).fetchall()
+    return [
+        {
+            "history_id": int(row["history_id"]),
+            "offer_id": int(row["offer_id"]),
+            "product_id": row["product_id"],
+            "estimated_price_vnd": int(row["estimated_price_vnd"]),
+            "price_display_vnd": row["price_display_vnd"],
+            "price_source_name": row["price_source_name"],
+            "price_source_url": row["price_source_url"],
+            "price_source_product_id": row["price_source_product_id"],
+            "price_checked_at": _format_timestamp(row["price_checked_at"]),
+            "availability_status": row["availability_status"],
+            "availability_checked_at": _format_timestamp(row["availability_checked_at"]),
+            "recorded_at": _format_timestamp(row["recorded_at"]),
+        }
+        for row in rows
+    ]
+
+
+def list_crawl_runs(
+    limit: int = 20,
+    database_url: str | None = None,
+) -> list[dict]:
+    """Return recent retailer discovery/refresh execution records."""
+    if limit <= 0:
+        return []
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        rows = connection.execute(
+            """
+            SELECT run_id, run_type, retailer_key, started_at, finished_at,
+                   status, attempted_count, success_count, failure_count
+            FROM crawl_runs
+            ORDER BY run_id DESC
+            LIMIT %s
+            """,
+            (limit,),
+        ).fetchall()
+    return [
+        {
+            "run_id": int(row["run_id"]),
+            "run_type": row["run_type"],
+            "retailer_key": row["retailer_key"],
+            "started_at": _format_timestamp(row["started_at"]),
+            "finished_at": _format_timestamp(row.get("finished_at")) if row.get("finished_at") else "",
+            "status": row["status"],
+            "attempted_count": int(row["attempted_count"]),
+            "success_count": int(row["success_count"]),
+            "failure_count": int(row["failure_count"]),
+        }
+        for row in rows
+    ]
+
+
+def list_crawl_errors(
+    run_id: int | None = None,
+    limit: int = 50,
+    database_url: str | None = None,
+) -> list[dict]:
+    """Return recent retailer crawl errors, optionally filtered by run_id."""
+    if limit <= 0:
+        return []
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        if run_id is not None:
+            rows = connection.execute(
+                """
+                SELECT error_id, run_id, source_url, error_type, message, created_at
+                FROM crawl_errors
+                WHERE run_id = %s
+                ORDER BY error_id DESC
+                LIMIT %s
+                """,
+                (run_id, limit),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                """
+                SELECT error_id, run_id, source_url, error_type, message, created_at
+                FROM crawl_errors
+                ORDER BY error_id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+    return [
+        {
+            "error_id": int(row["error_id"]),
+            "run_id": int(row["run_id"]),
+            "source_url": row["source_url"],
+            "error_type": row["error_type"],
+            "message": row["message"],
+            "created_at": _format_timestamp(row["created_at"]),
+        }
+        for row in rows
+    ]
+
+
+def get_catalog_stats(database_url: str | None = None) -> dict:
+    """Return summary metrics of products, offers, and history snapshots in PostgreSQL."""
+    initialize_database(database_url)
+    with closing(connect_database(database_url)) as connection:
+        totals = connection.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM products) AS total_products,
+                (SELECT COUNT(*) FROM product_offers) AS total_offers,
+                (SELECT COUNT(*) FROM price_availability_history) AS total_history
+            """
+        ).fetchone()
+        by_category_rows = connection.execute(
+            """
+            SELECT category,
+                   COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE availability_status = 'in_stock') AS in_stock
+            FROM product_catalog_flat
+            GROUP BY category
+            ORDER BY category
+            """
+        ).fetchall()
+        by_status_rows = connection.execute(
+            """
+            SELECT availability_status, COUNT(*) AS count
+            FROM product_catalog_flat
+            GROUP BY availability_status
+            ORDER BY availability_status
+            """
+        ).fetchall()
+        by_retailer_rows = connection.execute(
+            """
+            SELECT retailer_key, COUNT(*) AS count
+            FROM product_offers
+            GROUP BY retailer_key
+            ORDER BY retailer_key
+            """
+        ).fetchall()
+    by_status = {row["availability_status"]: int(row["count"]) for row in by_status_rows}
+    return {
+        "total_products": int(totals["total_products"]),
+        "in_stock_products": int(by_status.get("in_stock", 0)),
+        "total_offers": int(totals["total_offers"]),
+        "total_history": int(totals["total_history"]),
+        "by_category": {
+            row["category"]: {
+                "total": int(row["total"]),
+                "in_stock": int(row["in_stock"]),
+            }
+            for row in by_category_rows
+        },
+        "by_status": by_status,
+        "by_retailer": {row["retailer_key"]: int(row["count"]) for row in by_retailer_rows},
+    }
+
 

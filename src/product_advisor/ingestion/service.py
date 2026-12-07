@@ -6,6 +6,7 @@ import argparse
 import time
 from datetime import date
 from pathlib import Path
+from typing import Callable
 
 from product_advisor.config import DATA_DIR
 from product_advisor.db.repository import (
@@ -33,7 +34,16 @@ def _matching_variant(product: RetailProduct, sku: str) -> RetailVariant:
     raise ValueError(f"Không tìm thấy SKU chính xác {sku!r} trên trang sản phẩm.")
 
 
-def refresh_retailer(retailer_key: str) -> tuple[int, int, list[dict]]:
+def refresh_retailer(
+    retailer_key: str,
+    *,
+    event_callback: Callable[[str], None] | None = None,
+) -> tuple[int, int, list[dict]]:
+    def _emit(line: str) -> None:
+        print(line, flush=True)
+        if event_callback is not None:
+            event_callback(line)
+
     adapter = get_retailer(retailer_key)
     offers = load_retailer_offers(retailer_key)
     run_id = start_crawl_run("refresh", retailer_key)
@@ -43,10 +53,9 @@ def refresh_retailer(retailer_key: str) -> tuple[int, int, list[dict]]:
     for offer in offers:
         url = str(offer["price_source_url"])
         position = succeeded + len(failures) + 1
-        print(
+        _emit(
             f"[{retailer_key.upper()}][refresh] {position}/{len(offers)} "
-            f"đang cập nhật SKU {offer['price_source_product_id']}: {url}",
-            flush=True,
+            f"đang cập nhật SKU {offer['price_source_product_id']}: {url}"
         )
         try:
             product = adapter.fetch_product(url)
@@ -60,20 +69,18 @@ def refresh_retailer(retailer_key: str) -> tuple[int, int, list[dict]]:
             ):
                 changed += 1
             succeeded += 1
-            print(
+            _emit(
                 f"[{retailer_key.upper()}][refresh] xong: {product.name} | "
                 f"{price:,} VND | "
-                f"{'còn hàng' if variant.in_stock else 'hết hàng'}",
-                flush=True,
+                f"{'còn hàng' if variant.in_stock else 'hết hàng'}"
             )
         except Exception as error:
             failures.append(
                 {"url": url, "error_type": type(error).__name__, "message": str(error)}
             )
-            print(
+            _emit(
                 f"[{retailer_key.upper()}][refresh] lỗi: "
-                f"{type(error).__name__} | {error}",
-                flush=True,
+                f"{type(error).__name__} | {error}"
             )
         finally:
             if adapter.delay_seconds:

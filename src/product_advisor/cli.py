@@ -15,12 +15,39 @@ HELP = """Hệ thống RAG tư vấn sản phẩm.
 Cách dùng:
   python -m product_advisor chat
   python -m product_advisor web [--port 8501] [--host 127.0.0.1] [--headless]
+  python -m product_advisor admin [--port 8000] [--host 127.0.0.1]
   python -m product_advisor db init|import|validate|export|migrate-sqlite
   python -m product_advisor data prepare|validate
   python -m product_advisor index build
   python -m product_advisor retail collect|refresh|review|run|coverage|promote|normalize
-  python -m product_advisor evaluate
+  python -m product_advisor evaluate [--qu | --ablation | --e2e | --merge ...]
 """
+
+
+def _run_admin(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m product_advisor admin",
+        description="Khởi chạy trang Web Quản trị tri thức (FastAPI) cho Product Advisor.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Cổng chạy máy chủ FastAPI Admin (mặc định: 8000).",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Địa chỉ lắng nghe (mặc định: 127.0.0.1).",
+    )
+    args = parser.parse_args(argv)
+    import uvicorn
+
+    from product_advisor.admin.app import create_admin_app
+
+    app = create_admin_app()
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
 
 
 def _run_web(argv: list[str]) -> int:
@@ -91,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
         return chat_main(rest)
     if command == "web":
         return _run_web(rest)
+    if command == "admin":
+        return _run_admin(rest)
     if command == "db":
         from product_advisor.db.cli import main as db_main
 
@@ -156,8 +185,19 @@ def main(argv: list[str] | None = None) -> int:
             return normalization_main(action_args)
     if command == "evaluate":
         if rest and rest[0] in {"-h", "--help"}:
-            print("Cách dùng: python -m product_advisor evaluate")
+            print(
+                "Cách dùng:\n"
+                "  python -m product_advisor evaluate              # Baseline 30 câu retrieval offline\n"
+                "  python -m product_advisor evaluate --qu         # 40 câu Query Understanding offline\n"
+                "  python -m product_advisor evaluate --ablation   # Ablation 3 cấu hình + Retrieval nâng cao + Knowledge offline\n"
+                "  python -m product_advisor evaluate --e2e ...    # 24 kịch bản End-to-End qua LangGraph & LLM\n"
+                "  python -m product_advisor evaluate --merge ...  # Gộp kết quả thành 1 file báo cáo duy nhất"
+            )
             return 0
+        if "--e2e" in rest or "--merge" in rest:
+            from product_advisor.chat.evaluation import main as chat_eval_main
+
+            return chat_eval_main(rest)
         from product_advisor.rag.evaluation import main as evaluation_main
 
         return evaluation_main(rest)
